@@ -1,0 +1,1127 @@
+"""年別 gzip CSV (data/raw/occto_YYYY.csv.gz) から静的インタラクティブ HTML ダッシュボードを生成する。
+
+出力ファイル:
+- site/data/dashboard_data.js : グラフ描画用の日次全期間データ + 直近30日分の30分値データ
+- site/index.html             : サーバー不要（GitHub Pages / ローカル file:// 両対応）のダッシュボード本体
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import json
+import sys
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from occto_core import (
+    DATA_RAW_DIR,
+    KWH_PER_MWH,
+    SITE_DIR,
+    SLOT_HOURS,
+    get_unit_meta,
+    list_year_files,
+    slot_dt_to_business_date,
+)
+
+JST = timezone(timedelta(hours=9))
+RECENT_30M_DAYS = 30
+
+
+def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dict:
+    """全 .csv.gz を読み込み、フロントエンド向けの軽量データ辞書を構築する。"""
+    files = list_year_files(raw_dir)
+    if not files:
+        raise FileNotFoundError(f"データファイルが見つかりません: {raw_dir}")
+
+    # (plant, raw_unit) -> メタ情報のキャッシュ & ユニーク号機一覧
+    unit_key_to_meta: Dict[Tuple[str, str], dict] = {}
+    # daily_kwh[(label, bdate)] = 合計 kWh
+    daily_kwh: Dict[Tuple[str, str], float] = defaultdict(float)
+    # daily_slot_count[(label, bdate)] = その号機のその日のレコード数
+    daily_slot_count: Dict[Tuple[str, str], int] = defaultdict(int)
+    all_dates_set: set[str] = set()
+
+    # 1パス目: 全期間の日次集計と最新日の特定
+    print("📖 年別 CSV.gz を集計中...")
+    for path in files:
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as f:
+            reader = csv.reader(f)
+            next(reader, None)
+            for row in reader:
+                if len(row) < 4:
+                    continue
+                dt_str, plant, raw_unit, val_s = row[0], row[1], row[2], row[3]
+                key = (plant, raw_unit)
+                meta = unit_key_to_meta.get(key)
+                if meta is None:
+                    meta = get_unit_meta(plant, raw_unit)
+                    unit_key_to_meta[key] = meta
+                label = meta["label"]
+                bdate = slot_dt_to_business_date(dt_str)
+                all_dates_set.add(bdate)
+                val = float(val_s) if val_s != "0" else 0.0
+                daily_kwh[(label, bdate)] += val
+                daily_slot_count[(label, bdate)] += 1
+
+    if not all_dates_set:
+        raise RuntimeError("有効なデータ行がありませんでした。")
+
+    # ラベルごとに一意化して北→南＋日本原電順に並べる
+    label_to_meta: Dict[str, dict] = {}
+    for meta in unit_key_to_meta.values():
+        label_to_meta.setdefault(meta["label"], meta)
+
+    sorted_metas = sorted(label_to_meta.values(), key=lambda m: m["sort_key"])
+    label_to_idx = {m["label"]: idx for idx, m in enumerate(sorted_metas)}
+
+    first_date_str = min(all_dates_set)
+    last_date_str = max(all_dates_set)
+    first_d = date.fromisoformat(first_date_str)
+    last_d = date.fromisoformat(last_date_str)
+
+    # 連続した日付軸を作る（欠損日は null として視覚的に分かるようにする）
+    dates: List[str] = []
+    cur_d = first_d
+    while cur_d <= last_d:
+        dates.append(cur_d.isoformat())
+        cur_d += timedelta(days=1)
+
+    n_units = len(sorted_metas)
+    n_dates = len(dates)
+
+    # 日次 MWh 行列 (units x dates) と日次有効時間行列
+    # 通常は 48 スロット (24h) なので、容量計算用に日次スロット数が48未満の異常日だけ補正テーブルに持つ
+    daily_mwh: List[List[float | None]] = [[None] * n_dates for _ in range(n_units)]
+    daily_hours: List[float] = [24.0] * n_dates
+
+    for d_idx, d_str in enumerate(dates):
+        max_slots = 0
+        for u_idx, meta in enumerate(sorted_metas):
+            label = meta["label"]
+            cnt = daily_slot_count.get((label, d_str), 0)
+            if cnt > 0:
+                mwh = round(daily_kwh[(label, d_str)] / KWH_PER_MWH, 1)
+                daily_mwh[u_idx][d_idx] = 0 if mwh == 0.0 else mwh
+                if cnt > max_slots:
+                    max_slots = cnt
+        if 0 < max_slots < 48:
+            daily_hours[d_idx] = round(max_slots * SLOT_HOURS, 1)
+
+    # 2パス目: 直近 recent_days 日分の 30分値データを抽出
+    recent_start_d = max(first_d, last_d - timedelta(days=recent_days - 1))
+    recent_start_str = recent_start_d.isoformat()
+    recent_years = {recent_start_d.year, last_d.year}
+
+    recent_slots_map: Dict[Tuple[int, str], float] = {}
+    recent_dts_set: set[str] = set()
+
+    for path in files:
+        # ファイル名 occto_YYYY.csv.gz から年を抽出して対象年だけ読む
+        stem = path.name.replace("occto_", "").replace(".csv.gz", "")
+        if stem.isdigit() and int(stem) not in recent_years:
+            continue
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as f:
+            reader = csv.reader(f)
+            next(reader, None)
+            for row in reader:
+                if len(row) < 4:
+                    continue
+                dt_str, plant, raw_unit, val_s = row[0], row[1], row[2], row[3]
+                bdate = slot_dt_to_business_date(dt_str)
+                if bdate < recent_start_str:
+                    continue
+                meta = unit_key_to_meta[(plant, raw_unit)]
+                u_idx = label_to_idx[meta["label"]]
+                recent_dts_set.add(dt_str)
+                val = float(val_s) if val_s != "0" else 0.0
+                recent_slots_map[(u_idx, dt_str)] = val
+
+    recent_dts = sorted(recent_dts_set)
+    n_recent = len(recent_dts)
+    recent_mwh: List[List[float | None]] = [[None] * n_recent for _ in range(n_units)]
+    for t_idx, dt_str in enumerate(recent_dts):
+        for u_idx in range(n_units):
+            val = recent_slots_map.get((u_idx, dt_str))
+            if val is not None:
+                mwh = round(val / KWH_PER_MWH, 2)
+                recent_mwh[u_idx][t_idx] = 0 if mwh == 0.0 else mwh
+
+    # 発電所マスタ（ドロップダウン用）
+    plants_order: List[dict] = []
+    seen_plants: Dict[str, dict] = {}
+    for u_idx, meta in enumerate(sorted_metas):
+        p_name = meta["plant"]
+        if p_name not in seen_plants:
+            entry = {
+                "co": meta["co"],
+                "plant": p_name,
+                "label": f"{meta['co']} {p_name}".strip(),
+                "unit_indices": [],
+            }
+            seen_plants[p_name] = entry
+            plants_order.append(entry)
+        seen_plants[p_name]["unit_indices"].append(u_idx)
+
+    units_out = [
+        {
+            "co": m["co"],
+            "plant": m["plant"],
+            "unit": m["unit"],
+            "label": m["label"],
+            "cap": m["capacity_mw"],
+            "active": m["active"],
+        }
+        for m in sorted_metas
+    ]
+
+    generated_at = datetime.now(JST).strftime("%Y-%m-%d %H:%M JST")
+    return {
+        "meta": {
+            "generated_at": generated_at,
+            "first_date": first_date_str,
+            "last_date": last_date_str,
+            "total_units": n_units,
+            "total_days": n_dates,
+            "recent_30m_start": recent_start_str,
+            "recent_30m_days": recent_days,
+        },
+        "units": units_out,
+        "plants": plants_order,
+        "daily": {
+            "dates": dates,
+            "hours": daily_hours,
+            "mwh": daily_mwh,
+        },
+        "recent30m": {
+            "dts": recent_dts,
+            "mwh": recent_mwh,
+        },
+    }
+
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow, noarchive" />
+  <title>原子力発電実績ダッシュボード | OCCTO Archive</title>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #131a26;
+      --surface-2: #1a2333;
+      --border: #263248;
+      --text: #e6edf7;
+      --muted: #8ea0b8;
+      --accent: #00d4a0;
+      --accent-dim: rgba(0, 212, 160, 0.14);
+      --blue: #38bdf8;
+      --amber: #fbbf24;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", Meiryo, sans-serif;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 18px 20px 40px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .title-group h1 {
+      margin: 0;
+      font-size: 1.45rem;
+      color: var(--accent);
+      letter-spacing: 0.02em;
+    }
+    .title-group p {
+      margin: 3px 0 0;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+    .meta-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 0.8rem;
+    }
+    .badge {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 12px;
+      color: var(--muted);
+    }
+    .badge strong { color: var(--text); }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+    .kpi-label {
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .kpi-value {
+      font-size: 1.55rem;
+      font-weight: 700;
+      color: var(--text);
+      letter-spacing: -0.01em;
+    }
+    .kpi-value.accent { color: var(--accent); }
+    .kpi-sub {
+      font-size: 0.76rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px 20px;
+    }
+    .ctrl-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .ctrl-label {
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-right: 4px;
+      font-weight: 600;
+    }
+    .seg {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+    }
+    .seg button {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 5px 11px;
+      font-size: 0.82rem;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .seg button:hover { color: var(--text); }
+    .seg button.active {
+      background: var(--accent-dim);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    input[type="date"], select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 0.84rem;
+    }
+    input[type="date"]::-webkit-calendar-picker-indicator {
+      filter: invert(0.8);
+    }
+    .btn {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.82rem;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .btn-primary {
+      background: var(--accent-dim);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .btn-primary:hover {
+      background: var(--accent);
+      color: #062118;
+    }
+    .controls-spacer { flex: 1; }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 1.05rem;
+      color: var(--text);
+    }
+    .section-head .hint {
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .chart-box {
+      width: 100%;
+    }
+    #heatmap-chart { height: 740px; }
+    #national-chart { height: 300px; }
+    #detail-chart { height: 420px; }
+
+    .notice {
+      font-size: 0.8rem;
+      color: var(--amber);
+      margin-top: 6px;
+      display: none;
+    }
+    footer {
+      text-align: center;
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-top: 24px;
+    }
+    footer a { color: var(--blue); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+
+    @media (max-width: 768px) {
+      .container { padding: 12px 10px 30px; }
+      #heatmap-chart { height: 640px; }
+      .title-group h1 { font-size: 1.2rem; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="title-group">
+        <h1>⚛️ 原子力発電実績アーカイブ</h1>
+        <p>電力広域的運営推進機関（OCCTO）公開30分値実績の日次自動収集・可視化ダッシュボード</p>
+      </div>
+      <div class="meta-badges">
+        <span class="badge">収録期間: <strong id="meta-range">-</strong></span>
+        <span class="badge">最終ビルド: <strong id="meta-updated">-</strong></span>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">最新データ日 (<span id="kpi-date">-</span>) の総発電量</div>
+        <div class="kpi-value accent" id="kpi-total-mwh">-</div>
+        <div class="kpi-sub" id="kpi-avg-mw">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">稼働中の号機数（出力 &gt; 0）</div>
+        <div class="kpi-value" id="kpi-running-units">-</div>
+        <div class="kpi-sub" id="kpi-running-cap">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">稼働号機の平均設備利用率</div>
+        <div class="kpi-value" id="kpi-running-cf">-</div>
+        <div class="kpi-sub" id="kpi-all-cf">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">前日比（全国総発電量）</div>
+        <div class="kpi-value" id="kpi-diff">-</div>
+        <div class="kpi-sub" id="kpi-diff-sub">-</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="controls">
+        <div class="ctrl-group">
+          <span class="ctrl-label">指標</span>
+          <div class="seg" id="seg-metric">
+            <button data-val="capacity_factor" class="active">設備利用率 (%)</button>
+            <button data-val="energy">発電量 (MWh)</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">粒度</span>
+          <div class="seg" id="seg-gran">
+            <button data-val="30min">30分</button>
+            <button data-val="D" class="active">日別</button>
+            <button data-val="W">週別</button>
+            <button data-val="M">月別</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">期間</span>
+          <div class="seg" id="seg-preset">
+            <button data-days="7">7日</button>
+            <button data-days="30" class="active">30日</button>
+            <button data-days="90">90日</button>
+            <button data-days="365">1年</button>
+            <button data-days="all">全期間</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <input type="date" id="start-date" aria-label="開始日" />
+          <span style="color:var(--muted)">〜</span>
+          <input type="date" id="end-date" aria-label="終了日" />
+        </div>
+
+        <div class="controls-spacer"></div>
+
+        <div class="ctrl-group">
+          <button class="btn btn-primary" id="btn-csv">⬇️ CSV出力（表示中データ）</button>
+        </div>
+      </div>
+      <div id="gran-notice" class="notice"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>🗺️ 全国 原子力発電所 稼働ヒートマップ</h2>
+        <span class="hint">北から南＋日本原電順 ／ 行をクリックすると下の発電所別詳細が切り替わります</span>
+      </div>
+      <div id="heatmap-chart" class="chart-box"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>⚡ 全国合計 推移（総発電量 &amp; 稼働基数）</h2>
+        <span class="hint">選択中の期間・粒度における全国合計値</span>
+      </div>
+      <div id="national-chart" class="chart-box"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>📈 発電所別 詳細推移（号機別折れ線）</h2>
+        <div class="ctrl-group">
+          <span class="ctrl-label">発電所</span>
+          <select id="plant-select" aria-label="発電所を選択"></select>
+        </div>
+      </div>
+      <div id="detail-chart" class="chart-box"></div>
+    </section>
+
+    <footer>
+      出典: <a href="https://hatsuden-kokai.occto.or.jp/hks-web-public/disclaimer-agree" target="_blank" rel="noopener">電力広域的運営推進機関（OCCTO）発電実績公開システム</a> ・ 定格出力は JANSI 公表値に基づく
+    </footer>
+  </div>
+
+  <script src="data/dashboard_data.js"></script>
+  <script>
+    (() => {
+      const DATA = window.OCCTO_DATA;
+      if (!DATA) {
+        document.body.innerHTML = "<p style='padding:24px;color:#f87171;'>データファイル (data/dashboard_data.js) の読み込みに失敗しました。</p>";
+        return;
+      }
+
+      const { meta, units, plants, daily, recent30m } = DATA;
+      const state = {
+        metric: "capacity_factor", // "capacity_factor" | "energy"
+        gran: "D",                 // "30min" | "D" | "W" | "M"
+        startDate: "",
+        endDate: meta.last_date,
+        selectedPlant: "",
+      };
+
+      // DOM elements
+      const elStart = document.getElementById("start-date");
+      const elEnd = document.getElementById("end-date");
+      const elPlant = document.getElementById("plant-select");
+      const elNotice = document.getElementById("gran-notice");
+
+      // Header metadata
+      document.getElementById("meta-range").textContent = `${meta.first_date} 〜 ${meta.last_date} (${meta.total_days}日)`;
+      document.getElementById("meta-updated").textContent = meta.generated_at;
+
+      elStart.min = meta.first_date;
+      elStart.max = meta.last_date;
+      elEnd.min = meta.first_date;
+      elEnd.max = meta.last_date;
+
+      // Utility: ISO date shift
+      function shiftIsoDate(iso, diffDays) {
+        const d = new Date(iso + "T00:00:00Z");
+        d.setUTCDate(d.getUTCDate() + diffDays);
+        return d.toISOString().slice(0, 10);
+      }
+
+      function weekStartMonday(iso) {
+        const d = new Date(iso + "T00:00:00Z");
+        const day = d.getUTCDay(); // 0=Sun, 1=Mon, ...
+        const offset = day === 0 ? -6 : 1 - day;
+        d.setUTCDate(d.getUTCDate() + offset);
+        return d.toISOString().slice(0, 10);
+      }
+
+      // Compute KPI for latest day
+      function renderKPIs() {
+        const lastIdx = daily.dates.length - 1;
+        const prevIdx = lastIdx - 1;
+        const lastDate = daily.dates[lastIdx];
+        const hours = daily.hours[lastIdx] || 24;
+
+        let totalMwh = 0;
+        let prevTotalMwh = 0;
+        let runningUnits = 0;
+        let runningCap = 0;
+        let totalCap = 0;
+        let runningCfSum = 0;
+        let allCfSum = 0;
+        let allCfCount = 0;
+
+        units.forEach((u, ui) => {
+          const v = daily.mwh[ui][lastIdx];
+          const pv = prevIdx >= 0 ? daily.mwh[ui][prevIdx] : null;
+          if (v !== null) totalMwh += v;
+          if (pv !== null) prevTotalMwh += pv;
+          if (u.cap) {
+            totalCap += u.cap;
+            if (v !== null) {
+              const cf = (v / (u.cap * hours)) * 100;
+              allCfSum += cf;
+              allCfCount += 1;
+              if (v > 0) {
+                runningUnits += 1;
+                runningCap += u.cap;
+                runningCfSum += cf;
+              }
+            }
+          } else if (v !== null && v > 0) {
+            runningUnits += 1;
+          }
+        });
+
+        const avgMw = totalMwh / hours;
+        const runningCf = runningUnits > 0 ? runningCfSum / runningUnits : 0;
+        const allCf = allCfCount > 0 ? allCfSum / allCfCount : 0;
+
+        document.getElementById("kpi-date").textContent = lastDate;
+        document.getElementById("kpi-total-mwh").textContent = `${Math.round(totalMwh).toLocaleString()} MWh`;
+        document.getElementById("kpi-avg-mw").textContent = `平均出力 ${Math.round(avgMw).toLocaleString()} MW (約 ${(avgMw / 1000).toFixed(2)} GW)`;
+        document.getElementById("kpi-running-units").textContent = `${runningUnits} / ${units.length} 基`;
+        document.getElementById("kpi-running-cap").textContent = `稼働定格容量 ${runningCap.toLocaleString()} / ${totalCap.toLocaleString()} MW`;
+        document.getElementById("kpi-running-cf").textContent = `${runningCf.toFixed(1)} %`;
+        document.getElementById("kpi-all-cf").textContent = `全${units.length}基平均: ${allCf.toFixed(1)} %`;
+
+        if (prevIdx >= 0) {
+          const diff = totalMwh - prevTotalMwh;
+          const pct = prevTotalMwh > 0 ? (diff / prevTotalMwh) * 100 : 0;
+          const sign = diff >= 0 ? "+" : "";
+          const elDiff = document.getElementById("kpi-diff");
+          elDiff.textContent = `${sign}${Math.round(diff).toLocaleString()} MWh`;
+          elDiff.style.color = diff > 0 ? "#00d4a0" : diff < 0 ? "#f87171" : "var(--text)";
+          document.getElementById("kpi-diff-sub").textContent = `前日 (${daily.dates[prevIdx]}) 比 ${sign}${pct.toFixed(1)}%`;
+        }
+      }
+
+      // Populate plant selector (default to first plant currently running on latest day)
+      function initPlantSelect() {
+        const lastIdx = daily.dates.length - 1;
+        let defaultPlant = plants[0]?.plant || "";
+        for (const p of plants) {
+          const isRunning = p.unit_indices.some((ui) => (daily.mwh[ui][lastIdx] || 0) > 0);
+          if (isRunning) {
+            defaultPlant = p.plant;
+            break;
+          }
+        }
+        elPlant.innerHTML = "";
+        plants.forEach((p) => {
+          const opt = document.createElement("option");
+          opt.value = p.plant;
+          opt.textContent = p.label;
+          elPlant.appendChild(opt);
+        });
+        state.selectedPlant = defaultPlant;
+        elPlant.value = defaultPlant;
+      }
+
+      // Build aggregated series for current state
+      // Returns: { xLabels: string[], values: (number|null)[][], mwhMatrix: (number|null)[][], cfMatrix: (number|null)[][], runningCounts: number[], totalMwh: number[] }
+      function computeViewData() {
+        const { gran, startDate, endDate, metric } = state;
+        const nU = units.length;
+
+        if (gran === "30min") {
+          const idxs = [];
+          for (let i = 0; i < recent30m.dts.length; i++) {
+            const dt = recent30m.dts[i];
+            const d = dt.endsWith(" 00:00") ? shiftIsoDate(dt.slice(0, 10), -1) : dt.slice(0, 10);
+            if (d >= startDate && d <= endDate) idxs.push(i);
+          }
+          const xLabels = idxs.map((i) => recent30m.dts[i]);
+          const mwhMatrix = Array.from({ length: nU }, () => new Array(idxs.length).fill(null));
+          const cfMatrix = Array.from({ length: nU }, () => new Array(idxs.length).fill(null));
+          const totalMwh = new Array(idxs.length).fill(0);
+          const runningCounts = new Array(idxs.length).fill(0);
+
+          idxs.forEach((ti, outIdx) => {
+            for (let ui = 0; ui < nU; ui++) {
+              const v = recent30m.mwh[ui][ti];
+              if (v !== null) {
+                mwhMatrix[ui][outIdx] = v;
+                totalMwh[outIdx] += v;
+                if (v > 0) runningCounts[outIdx] += 1;
+                if (units[ui].cap) {
+                  cfMatrix[ui][outIdx] = Math.round((v / (units[ui].cap * 0.5)) * 1000) / 10;
+                }
+              }
+            }
+          });
+          return {
+            xLabels,
+            values: metric === "capacity_factor" ? cfMatrix : mwhMatrix,
+            mwhMatrix,
+            cfMatrix,
+            totalMwh: totalMwh.map((v) => Math.round(v * 10) / 10),
+            runningCounts,
+          };
+        }
+
+        // Daily / Weekly / Monthly from daily table
+        const buckets = new Map(); // bucketKey -> { dayIdxs: number[] }
+        for (let di = 0; di < daily.dates.length; di++) {
+          const d = daily.dates[di];
+          if (d < startDate || d > endDate) continue;
+          let bKey = d;
+          if (gran === "W") bKey = weekStartMonday(d);
+          else if (gran === "M") bKey = d.slice(0, 7);
+          if (!buckets.has(bKey)) buckets.set(bKey, []);
+          buckets.get(bKey).push(di);
+        }
+
+        const xLabels = Array.from(buckets.keys());
+        const mwhMatrix = Array.from({ length: nU }, () => new Array(xLabels.length).fill(null));
+        const cfMatrix = Array.from({ length: nU }, () => new Array(xLabels.length).fill(null));
+        const totalMwh = new Array(xLabels.length).fill(0);
+        const runningCounts = new Array(xLabels.length).fill(0);
+
+        xLabels.forEach((bKey, bi) => {
+          const dayIdxs = buckets.get(bKey);
+          let runningSumOverDays = 0;
+          let validDays = 0;
+
+          dayIdxs.forEach((di) => {
+            let dayRun = 0;
+            let hasAny = false;
+            for (let ui = 0; ui < nU; ui++) {
+              const v = daily.mwh[ui][di];
+              if (v !== null) {
+                hasAny = true;
+                if (v > 0) dayRun += 1;
+              }
+            }
+            if (hasAny) {
+              runningSumOverDays += dayRun;
+              validDays += 1;
+            }
+          });
+          runningCounts[bi] = validDays > 0 ? Math.round((runningSumOverDays / validDays) * 10) / 10 : 0;
+
+          for (let ui = 0; ui < nU; ui++) {
+            let sumMwh = 0;
+            let sumHours = 0;
+            let count = 0;
+            dayIdxs.forEach((di) => {
+              const v = daily.mwh[ui][di];
+              if (v !== null) {
+                sumMwh += v;
+                sumHours += daily.hours[di] || 24;
+                count += 1;
+              }
+            });
+            if (count > 0) {
+              const mwhRounded = Math.round(sumMwh * 10) / 10;
+              mwhMatrix[ui][bi] = mwhRounded;
+              totalMwh[bi] += mwhRounded;
+              if (units[ui].cap && sumHours > 0) {
+                cfMatrix[ui][bi] = Math.round((sumMwh / (units[ui].cap * sumHours)) * 1000) / 10;
+              }
+            }
+          }
+        });
+
+        return {
+          xLabels,
+          values: metric === "capacity_factor" ? cfMatrix : mwhMatrix,
+          mwhMatrix,
+          cfMatrix,
+          totalMwh: totalMwh.map((v) => Math.round(v * 10) / 10),
+          runningCounts,
+        };
+      }
+
+      let lastView = null;
+
+      function renderAll() {
+        // Notice for 30min granularity
+        if (state.gran === "30min") {
+          elNotice.style.display = "block";
+          elNotice.textContent = `ℹ️ 30分粒度データは直近 ${meta.recent_30m_days} 日間（${meta.recent_30m_start} 〜 ${meta.last_date}）を収録しています。より長期を見る場合は「日別 / 週別 / 月別」をご利用ください。`;
+        } else {
+          elNotice.style.display = "none";
+        }
+
+        const view = computeViewData();
+        lastView = view;
+        renderHeatmap(view);
+        renderNational(view);
+        renderDetail(view);
+      }
+
+      function renderHeatmap(view) {
+        const isCF = state.metric === "capacity_factor";
+        // Plotly heatmap plots row 0 at bottom, so reverse to keep North at top
+        const revIndices = units.map((_, i) => i).reverse();
+        const yLabels = revIndices.map((i) => units[i].label);
+        const z = revIndices.map((i) => view.values[i].map((v) => (v === null ? 0 : v)));
+        const customdata = revIndices.map((i) =>
+          view.xLabels.map((_, xi) => {
+            const m = view.mwhMatrix[i][xi];
+            const c = view.cfMatrix[i][xi];
+            return [
+              m === null ? "欠損" : `${m.toLocaleString()} MWh`,
+              c === null ? "-" : `${c.toFixed(1)} %`,
+              units[i].cap ? `${units[i].cap.toLocaleString()} MW` : "未登録",
+              units[i].plant,
+            ];
+          })
+        );
+
+        const trace = {
+          type: "heatmap",
+          x: view.xLabels,
+          y: yLabels,
+          z,
+          customdata,
+          colorscale: "GnBu",
+          zmin: 0,
+          zmax: isCF ? 100 : undefined,
+          colorbar: {
+            title: { text: isCF ? "%" : "MWh", side: "right" },
+            thickness: 14,
+            tickfont: { color: "#cbd5e1" },
+          },
+          hovertemplate:
+            "<b>%{y}</b><br>" +
+            "期間: %{x}<br>" +
+            "発電量: %{customdata[0]}<br>" +
+            "設備利用率: %{customdata[1]}<br>" +
+            "定格出力: %{customdata[2]}<extra></extra>",
+        };
+
+        const isMobile = window.innerWidth < 768;
+        const layout = {
+          paper_bgcolor: "rgba(0,0,0,0)",
+          plot_bgcolor: "#0e1522",
+          font: { color: "#cbd5e1", size: isMobile ? 10 : 12 },
+          margin: { l: isMobile ? 150 : 240, r: 50, t: 20, b: 50 },
+          xaxis: { gridcolor: "#1e293b", type: state.gran === "M" ? "category" : undefined },
+          yaxis: { gridcolor: "#1e293b", automargin: false },
+        };
+
+        const el = document.getElementById("heatmap-chart");
+        Plotly.react(el, [trace], layout, { responsive: true, displaylogo: false });
+
+        if (!el._clickBound) {
+          el._clickBound = true;
+          el.on("plotly_click", (ev) => {
+            const pt = ev?.points?.[0];
+            const plant = pt?.customdata?.[3];
+            if (plant) {
+              state.selectedPlant = plant;
+              elPlant.value = plant;
+              if (lastView) renderDetail(lastView);
+              document.getElementById("detail-chart").scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }
+          });
+        }
+      }
+
+      function renderNational(view) {
+        const unitLabel = state.gran === "30min" ? "MWh / 30分" : "MWh";
+        const traces = [
+          {
+            type: "scatter",
+            mode: "lines",
+            name: `全国総発電量 (${unitLabel})`,
+            x: view.xLabels,
+            y: view.totalMwh,
+            fill: "tozeroy",
+            fillcolor: "rgba(0, 212, 160, 0.16)",
+            line: { color: "#00d4a0", width: 2 },
+            yaxis: "y",
+            hovertemplate: "%{y:,.1f} MWh<extra>全国総発電量</extra>",
+          },
+          {
+            type: "scatter",
+            mode: "lines",
+            name: state.gran === "D" || state.gran === "30min" ? "稼働基数 (基)" : "平均稼働基数 (基)",
+            x: view.xLabels,
+            y: view.runningCounts,
+            line: { color: "#fbbf24", width: 2, dash: "dot" },
+            yaxis: "y2",
+            hovertemplate: "%{y:.1f} 基<extra>稼働基数</extra>",
+          },
+        ];
+
+        const layout = {
+          paper_bgcolor: "rgba(0,0,0,0)",
+          plot_bgcolor: "#0e1522",
+          font: { color: "#cbd5e1", size: 12 },
+          margin: { l: 70, r: 60, t: 20, b: 45 },
+          hovermode: "x unified",
+          legend: { orientation: "h", y: 1.15, x: 0 },
+          xaxis: { gridcolor: "#1e293b", type: state.gran === "M" ? "category" : undefined },
+          yaxis: { title: `総発電量 (${unitLabel})`, gridcolor: "#1e293b", rangemode: "tozero" },
+          yaxis2: {
+            title: "稼働基数 (基)",
+            overlaying: "y",
+            side: "right",
+            showgrid: false,
+            rangemode: "tozero",
+            range: [0, Math.max(20, ...view.runningCounts) + 2],
+          },
+        };
+
+        Plotly.react("national-chart", traces, layout, { responsive: true, displaylogo: false });
+      }
+
+      function renderDetail(view) {
+        const plantObj = plants.find((p) => p.plant === state.selectedPlant);
+        if (!plantObj) return;
+
+        const isCF = state.metric === "capacity_factor";
+        const yTitle = isCF ? "設備利用率 (%)" : "発電量 (MWh)";
+        const palette = ["#38bdf8", "#00d4a0", "#fbbf24", "#f472b6", "#a78bfa", "#fb923c", "#34d399"];
+
+        const traces = plantObj.unit_indices.map((ui, idx) => ({
+          type: "scatter",
+          mode: "lines",
+          name: units[ui].unit,
+          x: view.xLabels,
+          y: view.values[ui],
+          line: { width: 2.2, color: palette[idx % palette.length] },
+          hovertemplate: isCF ? "%{y:.1f} %<extra>" + units[ui].unit + "</extra>" : "%{y:,.1f} MWh<extra>" + units[ui].unit + "</extra>",
+        }));
+
+        const shapes = isCF
+          ? [{
+              type: "line",
+              xref: "paper",
+              x0: 0,
+              x1: 1,
+              yref: "y",
+              y0: 100,
+              y1: 100,
+              line: { color: "#64748b", width: 1.2, dash: "dot" },
+            }]
+          : [];
+
+        const layout = {
+          paper_bgcolor: "rgba(0,0,0,0)",
+          plot_bgcolor: "#0e1522",
+          font: { color: "#cbd5e1", size: 12 },
+          title: {
+            text: `${plantObj.label} — ${yTitle}推移`,
+            font: { size: 16, color: "#00d4a0" },
+            x: 0.5,
+          },
+          margin: { l: 70, r: 30, t: 55, b: 50 },
+          hovermode: "x unified",
+          legend: { orientation: "h", y: 1.08, x: 0 },
+          xaxis: { title: "日時", gridcolor: "#1e293b", type: state.gran === "M" ? "category" : undefined },
+          yaxis: { title: yTitle, gridcolor: "#1e293b", rangemode: "tozero", range: isCF ? [0, 112] : undefined },
+          shapes,
+        };
+
+        Plotly.react("detail-chart", traces, layout, { responsive: true, displaylogo: false });
+      }
+
+      // Preset range handler
+      function applyPreset(daysVal) {
+        state.endDate = meta.last_date;
+        if (daysVal === "all") {
+          state.startDate = meta.first_date;
+        } else {
+          const n = parseInt(daysVal, 10);
+          const candidate = shiftIsoDate(meta.last_date, -(n - 1));
+          state.startDate = candidate < meta.first_date ? meta.first_date : candidate;
+        }
+        elStart.value = state.startDate;
+        elEnd.value = state.endDate;
+        document.querySelectorAll("#seg-preset button").forEach((b) => {
+          b.classList.toggle("active", b.dataset.days === String(daysVal));
+        });
+      }
+
+      // Event bindings
+      document.querySelectorAll("#seg-metric button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.metric = btn.dataset.val;
+          document.querySelectorAll("#seg-metric button").forEach((b) => b.classList.toggle("active", b === btn));
+          renderAll();
+        });
+      });
+
+      document.querySelectorAll("#seg-gran button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.gran = btn.dataset.val;
+          document.querySelectorAll("#seg-gran button").forEach((b) => b.classList.toggle("active", b === btn));
+          // 30分粒度を選んだとき開始日が30日より前なら自動で直近7日に合わせる
+          if (state.gran === "30min" && state.startDate < meta.recent_30m_start) {
+            applyPreset(7);
+          }
+          renderAll();
+        });
+      });
+
+      document.querySelectorAll("#seg-preset button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const val = btn.dataset.days;
+          applyPreset(val);
+          // 全期間や1年を選んだときに30分粒度のままなら自動で日別に切替
+          if (state.gran === "30min" && (val === "all" || parseInt(val, 10) > meta.recent_30m_days)) {
+            state.gran = "D";
+            document.querySelectorAll("#seg-gran button").forEach((b) => b.classList.toggle("active", b.dataset.val === "D"));
+          }
+          renderAll();
+        });
+      });
+
+      [elStart, elEnd].forEach((input) => {
+        input.addEventListener("change", () => {
+          if (elStart.value && elEnd.value && elStart.value <= elEnd.value) {
+            state.startDate = elStart.value;
+            state.endDate = elEnd.value;
+            document.querySelectorAll("#seg-preset button").forEach((b) => b.classList.remove("active"));
+            renderAll();
+          }
+        });
+      });
+
+      elPlant.addEventListener("change", () => {
+        state.selectedPlant = elPlant.value;
+        if (lastView) renderDetail(lastView);
+      });
+
+      document.getElementById("btn-csv").addEventListener("click", () => {
+        if (!lastView) return;
+        const rows = [["datetime", "company", "plant", "unit", "label", "capacity_mw", "energy_mwh", "capacity_factor_pct"]];
+        for (let xi = 0; xi < lastView.xLabels.length; xi++) {
+          const dt = lastView.xLabels[xi];
+          for (let ui = 0; ui < units.length; ui++) {
+            const u = units[ui];
+            const m = lastView.mwhMatrix[ui][xi];
+            const c = lastView.cfMatrix[ui][xi];
+            rows.push([
+              dt,
+              u.co,
+              u.plant,
+              u.unit,
+              u.label,
+              u.cap ?? "",
+              m ?? "",
+              c ?? "",
+            ]);
+          }
+        }
+        const csvStr = "\uFEFF" + rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+        const blob = new Blob([csvStr], { type: "text/csv;charset=utf-8;" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `occto_${state.gran}_${state.startDate}_${state.endDate}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+      });
+
+      // Initialize
+      renderKPIs();
+      initPlantSelect();
+      applyPreset(30);
+      renderAll();
+    })();
+  </script>
+</body>
+</html>
+"""
+
+
+def build_site(raw_dir: Path, site_dir: Path, recent_days: int = RECENT_30M_DAYS) -> None:
+    payload = build_data_payload(raw_dir, recent_days=recent_days)
+
+    data_js_path = site_dir / "data" / "dashboard_data.js"
+    html_path = site_dir / "index.html"
+    data_js_path.parent.mkdir(parents=True, exist_ok=True)
+
+    json_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    data_js_path.write_text(f"window.OCCTO_DATA={json_text};\n", encoding="utf-8")
+    html_path.write_text(HTML_TEMPLATE, encoding="utf-8")
+    (site_dir / ".nojekyll").write_text("", encoding="utf-8")
+
+    js_kb = data_js_path.stat().st_size / 1024
+    print(f"✅ 静的サイト生成完了:")
+    print(f"   - {html_path.relative_to(ROOT)}")
+    print(f"   - {data_js_path.relative_to(ROOT)} ({js_kb:.1f} KB)")
+    print(f"   - 収録期間: {payload['meta']['first_date']} 〜 {payload['meta']['last_date']} ({payload['meta']['total_days']}日 / {payload['meta']['total_units']}号機)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="OCCTO 静的インタラクティブ HTML ダッシュボード生成")
+    parser.add_argument("--raw-dir", type=Path, default=DATA_RAW_DIR, help="入力データディレクトリ")
+    parser.add_argument("--out-dir", type=Path, default=SITE_DIR, help="出力先サイトディレクトリ")
+    parser.add_argument("--recent-days", type=int, default=RECENT_30M_DAYS, help="30分粒度の収録日数 (default: 30)")
+    args = parser.parse_args()
+    build_site(args.raw_dir, args.out_dir, recent_days=args.recent_days)
+
+
+if __name__ == "__main__":
+    main()

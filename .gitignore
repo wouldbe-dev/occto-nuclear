@@ -1,0 +1,17 @@
+# 大容量の既存 SQLite DB は GitHub 100MB 制限を超えるため除外（代わりに data/raw/occto_YYYY.csv.gz を管理）
+occto_data.db
+*.db
+*.db-journal
+
+# 自動生成サイト（GitHub Pages へは Actions の Artifact から直接デプロイする）
+site/
+
+# 一時ファイル・キャッシュ
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+old/
+newplot.png
