@@ -11,6 +11,7 @@ import argparse
 import csv
 import gzip
 import json
+import shutil
 import sys
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -515,6 +516,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         <div class="ctrl-group">
           <button class="btn btn-primary" id="btn-csv">⬇️ CSV出力（表示中データ）</button>
+          <select id="raw-year-select" aria-label="生データ年を選択"></select>
+          <button class="btn" id="btn-csv-raw" title="選択した年の全30分値生データ（kWh）をExcel対応CSVでダウンロード">⬇️ 30分生データCSV</button>
         </div>
       </div>
       <div id="gran-notice" class="notice"></div>
@@ -561,7 +564,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
 
-      const { meta, units, plants, daily, recent30m } = DATA;
+      const { meta, units, plants, daily, recent30m, rawFiles = [] } = DATA;
       const state = {
         metric: "capacity_factor", // "capacity_factor" | "energy"
         gran: "D",                 // "30min" | "D" | "W" | "M"
@@ -575,6 +578,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const elEnd = document.getElementById("end-date");
       const elPlant = document.getElementById("plant-select");
       const elNotice = document.getElementById("gran-notice");
+      const elRawYear = document.getElementById("raw-year-select");
+      const elBtnRaw = document.getElementById("btn-csv-raw");
+
+      // Populate yearly raw 30-min CSV selector (newest year first)
+      if (rawFiles.length > 0) {
+        rawFiles.forEach((f) => {
+          const opt = document.createElement("option");
+          opt.value = f.url;
+          opt.dataset.year = f.year;
+          opt.dataset.filename = f.filename;
+          opt.textContent = `${f.year}年 (${f.size_mb} MB)`;
+          elRawYear.appendChild(opt);
+        });
+      } else {
+        elRawYear.style.display = "none";
+        elBtnRaw.style.display = "none";
+      }
 
       // Header metadata
       document.getElementById("meta-range").textContent = `${meta.first_date} 〜 ${meta.last_date} (${meta.total_days}日)`;
@@ -1083,6 +1103,42 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         URL.revokeObjectURL(url);
       });
 
+      elBtnRaw.addEventListener("click", async () => {
+        const opt = elRawYear.selectedOptions[0];
+        if (!opt) return;
+        const url = opt.value;
+        const year = opt.dataset.year;
+        const origLabel = elBtnRaw.textContent;
+        elBtnRaw.disabled = true;
+        elBtnRaw.textContent = "⏳ 準備中...";
+        try {
+          if (typeof DecompressionStream !== "undefined") {
+            const resp = await fetch(url);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const decompressedStream = resp.body.pipeThrough(new DecompressionStream("gzip"));
+            const csvText = await new Response(decompressedStream).text();
+            const blob = new Blob(["\uFEFF", csvText], { type: "text/csv;charset=utf-8;" });
+            const blobUrl = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = blobUrl;
+            a.download = `occto_${year}_raw_30min.csv`;
+            a.click();
+            URL.revokeObjectURL(blobUrl);
+          } else {
+            throw new Error("DecompressionStream unavailable");
+          }
+        } catch (_err) {
+          // file:// で直接開いた場合などは圧縮ファイル (.csv.gz) の直接ダウンロードにフォールバック
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = opt.dataset.filename || `occto_${year}.csv.gz`;
+          a.click();
+        } finally {
+          elBtnRaw.disabled = false;
+          elBtnRaw.textContent = origLabel;
+        }
+      });
+
       // Initialize
       renderKPIs();
       initPlantSelect();
@@ -1098,6 +1154,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 def build_site(raw_dir: Path, site_dir: Path, recent_days: int = RECENT_30M_DAYS) -> None:
     payload = build_data_payload(raw_dir, recent_days=recent_days)
 
+    # 年別30分生データ (.csv.gz) を site/data/raw/ にコピーし、年リストを動的登録（2027年以降も自動追加）
+    site_raw_dir = site_dir / "data" / "raw"
+    site_raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_files = []
+    for src in sorted(list_year_files(raw_dir), reverse=True):
+        dst = site_raw_dir / src.name
+        shutil.copy2(src, dst)
+        year_str = src.name.replace("occto_", "").replace(".csv.gz", "")
+        raw_files.append({
+            "year": year_str,
+            "filename": src.name,
+            "url": f"data/raw/{src.name}",
+            "size_mb": round(src.stat().st_size / (1024 * 1024), 2),
+        })
+    payload["rawFiles"] = raw_files
+
     data_js_path = site_dir / "data" / "dashboard_data.js"
     html_path = site_dir / "index.html"
     data_js_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1111,6 +1183,7 @@ def build_site(raw_dir: Path, site_dir: Path, recent_days: int = RECENT_30M_DAYS
     print(f"✅ 静的サイト生成完了:")
     print(f"   - {html_path.relative_to(ROOT)}")
     print(f"   - {data_js_path.relative_to(ROOT)} ({js_kb:.1f} KB)")
+    print(f"   - 生データコピー: {len(raw_files)} ファイル ({', '.join(f['year'] for f in raw_files)})")
     print(f"   - 収録期間: {payload['meta']['first_date']} 〜 {payload['meta']['last_date']} ({payload['meta']['total_days']}日 / {payload['meta']['total_units']}号機)")
 
 
