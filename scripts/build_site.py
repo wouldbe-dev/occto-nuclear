@@ -454,24 +454,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <section class="kpi-grid">
       <div class="kpi-card">
-        <div class="kpi-label">最新データ日 (<span id="kpi-date">-</span>) の総発電量</div>
+        <div class="kpi-label">抽出期間の総発電量 (<span id="kpi-range">-</span>)</div>
         <div class="kpi-value accent" id="kpi-total-mwh">-</div>
         <div class="kpi-sub" id="kpi-avg-mw">-</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">稼働中の号機数（出力 &gt; 0）</div>
-        <div class="kpi-value" id="kpi-running-units">-</div>
-        <div class="kpi-sub" id="kpi-running-cap">-</div>
+        <div class="kpi-label">抽出期間の設備利用率（稼働実績あり号機）</div>
+        <div class="kpi-value accent" id="kpi-active-cf">-</div>
+        <div class="kpi-sub" id="kpi-active-sub">-</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">稼働号機の平均設備利用率</div>
-        <div class="kpi-value" id="kpi-running-cf">-</div>
-        <div class="kpi-sub" id="kpi-all-cf">-</div>
+        <div class="kpi-label">抽出期間の設備利用率（全基ベース）</div>
+        <div class="kpi-value" id="kpi-all-cf">-</div>
+        <div class="kpi-sub" id="kpi-all-sub">-</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">前日比（全国総発電量）</div>
-        <div class="kpi-value" id="kpi-diff">-</div>
-        <div class="kpi-sub" id="kpi-diff-sub">-</div>
+        <div class="kpi-label">最新データ日 (<span id="kpi-latest-date">-</span>) の稼働状況</div>
+        <div class="kpi-value" id="kpi-latest-units">-</div>
+        <div class="kpi-sub" id="kpi-latest-sub">-</div>
       </div>
     </section>
 
@@ -620,65 +620,116 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return d.toISOString().slice(0, 10);
       }
 
-      // Compute KPI for latest day
+      // Compute KPI for selected range (capacity-weighted) + latest day snapshot
       function renderKPIs() {
+        const { startDate, endDate } = state;
+        const nU = units.length;
+
+        const unitSumMwh = new Array(nU).fill(0);
+        const unitSumHours = new Array(nU).fill(0);
+        const unitEverRan = new Array(nU).fill(false);
+
+        let validDays = 0;
+        let totalPeriodHours = 0;
+        let sumDailyRunning = 0;
+
+        for (let di = 0; di < daily.dates.length; di++) {
+          const d = daily.dates[di];
+          if (d < startDate || d > endDate) continue;
+          const h = daily.hours[di] || 24;
+          let dayHasAny = false;
+          let dayRunning = 0;
+          for (let ui = 0; ui < nU; ui++) {
+            const v = daily.mwh[ui][di];
+            if (v !== null) {
+              dayHasAny = true;
+              unitSumMwh[ui] += v;
+              unitSumHours[ui] += h;
+              if (v > 0) {
+                unitEverRan[ui] = true;
+                dayRunning += 1;
+              }
+            }
+          }
+          if (dayHasAny) {
+            validDays += 1;
+            totalPeriodHours += h;
+            sumDailyRunning += dayRunning;
+          }
+        }
+
+        let periodTotalMwh = 0;
+        let allCapHours = 0;
+        let allCapMwh = 0;
+        let activeCapMwh = 0;
+        let activeCapHours = 0;
+        let activeUnitCount = 0;
+        let activeCapSum = 0;
+        let totalCapSum = 0;
+
+        for (let ui = 0; ui < nU; ui++) {
+          const cap = units[ui].cap;
+          periodTotalMwh += unitSumMwh[ui];
+          if (cap) {
+            totalCapSum += cap;
+            allCapMwh += unitSumMwh[ui];
+            allCapHours += cap * unitSumHours[ui];
+          }
+          if (unitEverRan[ui]) {
+            activeUnitCount += 1;
+            if (cap) {
+              activeCapSum += cap;
+              activeCapMwh += unitSumMwh[ui];
+              activeCapHours += cap * unitSumHours[ui];
+            }
+          }
+        }
+
+        const avgMw = totalPeriodHours > 0 ? periodTotalMwh / totalPeriodHours : 0;
+        const avgDailyMwh = validDays > 0 ? periodTotalMwh / validDays : 0;
+        const activeCf = activeCapHours > 0 ? (activeCapMwh / activeCapHours) * 100 : 0;
+        const allCf = allCapHours > 0 ? (allCapMwh / allCapHours) * 100 : 0;
+        const avgRunningUnits = validDays > 0 ? sumDailyRunning / validDays : 0;
+
+        document.getElementById("kpi-range").textContent = `${startDate} 〜 ${endDate}`;
+        document.getElementById("kpi-total-mwh").textContent = `${Math.round(periodTotalMwh).toLocaleString()} MWh`;
+        document.getElementById("kpi-avg-mw").textContent =
+          `平均出力 ${Math.round(avgMw).toLocaleString()} MW（1日平均 ${Math.round(avgDailyMwh).toLocaleString()} MWh / ${validDays}日）`;
+
+        document.getElementById("kpi-active-cf").textContent = `${activeCf.toFixed(1)} %`;
+        document.getElementById("kpi-active-sub").textContent =
+          `対象 ${activeUnitCount} 基（${activeCapSum.toLocaleString()} MW・定検停止含む・容量加重）`;
+
+        document.getElementById("kpi-all-cf").textContent = `${allCf.toFixed(1)} %`;
+        document.getElementById("kpi-all-sub").textContent =
+          `全${nU}基（${totalCapSum.toLocaleString()} MW）容量加重 ／ 期間平均 ${avgRunningUnits.toFixed(1)} 基稼働`;
+
+        // Latest day snapshot
         const lastIdx = daily.dates.length - 1;
         const prevIdx = lastIdx - 1;
         const lastDate = daily.dates[lastIdx];
-        const hours = daily.hours[lastIdx] || 24;
-
-        let totalMwh = 0;
-        let prevTotalMwh = 0;
-        let runningUnits = 0;
-        let runningCap = 0;
-        let totalCap = 0;
-        let runningCfSum = 0;
-        let allCfSum = 0;
-        let allCfCount = 0;
-
-        units.forEach((u, ui) => {
+        let latestMwh = 0;
+        let prevMwh = 0;
+        let latestRunning = 0;
+        for (let ui = 0; ui < nU; ui++) {
           const v = daily.mwh[ui][lastIdx];
           const pv = prevIdx >= 0 ? daily.mwh[ui][prevIdx] : null;
-          if (v !== null) totalMwh += v;
-          if (pv !== null) prevTotalMwh += pv;
-          if (u.cap) {
-            totalCap += u.cap;
-            if (v !== null) {
-              const cf = (v / (u.cap * hours)) * 100;
-              allCfSum += cf;
-              allCfCount += 1;
-              if (v > 0) {
-                runningUnits += 1;
-                runningCap += u.cap;
-                runningCfSum += cf;
-              }
-            }
-          } else if (v !== null && v > 0) {
-            runningUnits += 1;
+          if (v !== null) {
+            latestMwh += v;
+            if (v > 0) latestRunning += 1;
           }
-        });
-
-        const avgMw = totalMwh / hours;
-        const runningCf = runningUnits > 0 ? runningCfSum / runningUnits : 0;
-        const allCf = allCfCount > 0 ? allCfSum / allCfCount : 0;
-
-        document.getElementById("kpi-date").textContent = lastDate;
-        document.getElementById("kpi-total-mwh").textContent = `${Math.round(totalMwh).toLocaleString()} MWh`;
-        document.getElementById("kpi-avg-mw").textContent = `平均出力 ${Math.round(avgMw).toLocaleString()} MW (約 ${(avgMw / 1000).toFixed(2)} GW)`;
-        document.getElementById("kpi-running-units").textContent = `${runningUnits} / ${units.length} 基`;
-        document.getElementById("kpi-running-cap").textContent = `稼働定格容量 ${runningCap.toLocaleString()} / ${totalCap.toLocaleString()} MW`;
-        document.getElementById("kpi-running-cf").textContent = `${runningCf.toFixed(1)} %`;
-        document.getElementById("kpi-all-cf").textContent = `全${units.length}基平均: ${allCf.toFixed(1)} %`;
-
-        if (prevIdx >= 0) {
-          const diff = totalMwh - prevTotalMwh;
-          const pct = prevTotalMwh > 0 ? (diff / prevTotalMwh) * 100 : 0;
-          const sign = diff >= 0 ? "+" : "";
-          const elDiff = document.getElementById("kpi-diff");
-          elDiff.textContent = `${sign}${Math.round(diff).toLocaleString()} MWh`;
-          elDiff.style.color = diff > 0 ? "#00d4a0" : diff < 0 ? "#f87171" : "var(--text)";
-          document.getElementById("kpi-diff-sub").textContent = `前日 (${daily.dates[prevIdx]}) 比 ${sign}${pct.toFixed(1)}%`;
+          if (pv !== null) prevMwh += pv;
         }
+        document.getElementById("kpi-latest-date").textContent = lastDate;
+        document.getElementById("kpi-latest-units").textContent = `${latestRunning} / ${nU} 基稼働`;
+        let diffText = "";
+        if (prevIdx >= 0 && prevMwh > 0) {
+          const pct = ((latestMwh - prevMwh) / prevMwh) * 100;
+          const sign = pct >= 0 ? "+" : "";
+          diffText = `（前日比 ${sign}${pct.toFixed(1)}%）`;
+        }
+        document.getElementById("kpi-latest-sub").textContent =
+          `${Math.round(latestMwh).toLocaleString()} MWh ${diffText}`;
       }
 
       // Populate plant selector (default to first plant currently running on latest day)
@@ -829,6 +880,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           elNotice.style.display = "none";
         }
 
+        renderKPIs();
         const view = computeViewData();
         lastView = view;
         renderHeatmap(view);
@@ -1140,7 +1192,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
 
       // Initialize
-      renderKPIs();
       initPlantSelect();
       applyPreset(30);
       renderAll();
