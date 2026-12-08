@@ -182,6 +182,11 @@ def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dic
         for m in sorted_metas
     ]
 
+    unit_key_map = {
+        f"{plant}|{raw_unit}": label_to_idx[meta["label"]]
+        for (plant, raw_unit), meta in unit_key_to_meta.items()
+    }
+
     generated_at = datetime.now(JST).strftime("%Y-%m-%d %H:%M JST")
     return {
         "meta": {
@@ -192,8 +197,10 @@ def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dic
             "total_days": n_dates,
             "recent_30m_start": recent_start_str,
             "recent_30m_days": recent_days,
+            "max_30m_days": 7,
         },
         "units": units_out,
+        "unitKeyMap": unit_key_map,
         "plants": plants_order,
         "daily": {
             "dates": dates,
@@ -564,7 +571,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
 
-      const { meta, units, plants, daily, recent30m, rawFiles = [] } = DATA;
+      const { meta, units, unitKeyMap = {}, plants, daily, recent30m, rawFiles = [] } = DATA;
+      const MAX_30M_DAYS = meta.max_30m_days || 7;
+      const yearCsvCache = new Map();
+      const rawFileByYear = new Map(rawFiles.map((f) => [String(f.year), f]));
+      let renderSeq = 0;
       const state = {
         metric: "capacity_factor", // "capacity_factor" | "energy"
         gran: "D",                 // "30min" | "D" | "W" | "M"
@@ -610,6 +621,135 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const d = new Date(iso + "T00:00:00Z");
         d.setUTCDate(d.getUTCDate() + diffDays);
         return d.toISOString().slice(0, 10);
+      }
+
+      function diffDaysIso(startIso, endIso) {
+        const a = new Date(startIso + "T00:00:00Z");
+        const b = new Date(endIso + "T00:00:00Z");
+        return Math.round((b - a) / 86400000);
+      }
+
+      function clamp30MinRange(anchor) {
+        if (diffDaysIso(state.startDate, state.endDate) < MAX_30M_DAYS) return false;
+        if (anchor === "start") {
+          const maxEnd = shiftIsoDate(state.startDate, MAX_30M_DAYS - 1);
+          state.endDate = maxEnd > meta.last_date ? meta.last_date : maxEnd;
+        } else {
+          const minStart = shiftIsoDate(state.endDate, -(MAX_30M_DAYS - 1));
+          state.startDate = minStart < meta.first_date ? meta.first_date : minStart;
+        }
+        elStart.value = state.startDate;
+        elEnd.value = state.endDate;
+        return true;
+      }
+
+      function build30MinView(xLabels, mwhMatrix, metric) {
+        const nU = units.length;
+        const nT = xLabels.length;
+        const cfMatrix = Array.from({ length: nU }, () => new Array(nT).fill(null));
+        const totalMwh = new Array(nT).fill(0);
+        const runningCounts = new Array(nT).fill(0);
+
+        for (let ti = 0; ti < nT; ti++) {
+          for (let ui = 0; ui < nU; ui++) {
+            const v = mwhMatrix[ui][ti];
+            if (v !== null) {
+              totalMwh[ti] += v;
+              if (v > 0) runningCounts[ti] += 1;
+              if (units[ui].cap) {
+                cfMatrix[ui][ti] = Math.round((v / (units[ui].cap * 0.5)) * 1000) / 10;
+              }
+            }
+          }
+        }
+        return {
+          xLabels,
+          values: metric === "capacity_factor" ? cfMatrix : mwhMatrix,
+          mwhMatrix,
+          cfMatrix,
+          totalMwh: totalMwh.map((v) => Math.round(v * 10) / 10),
+          runningCounts,
+        };
+      }
+
+      async function fetchYearCsvText(yearStr) {
+        if (yearCsvCache.has(yearStr)) return yearCsvCache.get(yearStr);
+        const fileInfo = rawFileByYear.get(yearStr);
+        if (!fileInfo) return "";
+        if (typeof DecompressionStream === "undefined") {
+          throw new Error("ご利用のブラウザは過去データの自動解凍 (DecompressionStream) に対応していません。");
+        }
+        const resp = await fetch(fileInfo.url);
+        if (!resp.ok) throw new Error(`${yearStr}年データの取得に失敗しました (HTTP ${resp.status})`);
+        const stream = resp.body.pipeThrough(new DecompressionStream("gzip"));
+        const text = await new Response(stream).text();
+        yearCsvCache.set(yearStr, text);
+        return text;
+      }
+
+      async function loadHistorical30MinView(startDate, endDate, metric, onProgress) {
+        const startYear = parseInt(startDate.slice(0, 4), 10);
+        const endYear = parseInt(endDate.slice(0, 4), 10);
+        const years = [];
+        for (let y = startYear; y <= endYear; y++) years.push(String(y));
+
+        const nU = units.length;
+        // slotRows: Map<dt, Array<number|null>>
+        const slotRows = new Map();
+        const nextOfEnd = shiftIsoDate(endDate, 1);
+
+        for (const y of years) {
+          if (!yearCsvCache.has(y) && onProgress) onProgress(y);
+          const csvText = await fetchYearCsvText(y);
+          if (!csvText) continue;
+
+          // CSV is sorted by dt ("YYYY-MM-DD HH:MM")
+          let pos = csvText.indexOf("\n") + 1; // skip header
+          const len = csvText.length;
+          while (pos > 0 && pos < len) {
+            let nl = csvText.indexOf("\n", pos);
+            if (nl === -1) nl = len;
+            const line = csvText.slice(pos, nl);
+            pos = nl + 1;
+            if (line.length < 18) continue;
+
+            const dt = line.slice(0, 16);
+            const rawDay = dt.slice(0, 10);
+            if (rawDay > nextOfEnd) break;
+            if (rawDay < startDate) continue;
+
+            const bdate = dt.endsWith(" 00:00") ? shiftIsoDate(rawDay, -1) : rawDay;
+            if (bdate < startDate || bdate > endDate) continue;
+
+            const c1 = 16; // comma after dt
+            const c2 = line.indexOf(",", c1 + 1);
+            const c3 = line.indexOf(",", c2 + 1);
+            if (c2 === -1 || c3 === -1) continue;
+
+            const plant = line.slice(c1 + 1, c2);
+            const rawUnit = line.slice(c2 + 1, c3);
+            const ui = unitKeyMap[`${plant}|${rawUnit}`];
+            if (ui === undefined) continue;
+
+            const valKwh = parseFloat(line.slice(c3 + 1));
+            const valMwh = Number.isFinite(valKwh) ? Math.round((valKwh / 1000) * 100) / 100 : 0;
+
+            let arr = slotRows.get(dt);
+            if (!arr) {
+              arr = new Array(nU).fill(null);
+              slotRows.set(dt, arr);
+            }
+            arr[ui] = valMwh;
+          }
+        }
+
+        const sortedDts = Array.from(slotRows.keys()).sort();
+        const mwhMatrix = Array.from({ length: nU }, () => new Array(sortedDts.length).fill(null));
+        sortedDts.forEach((dt, ti) => {
+          const arr = slotRows.get(dt);
+          for (let ui = 0; ui < nU; ui++) mwhMatrix[ui][ti] = arr[ui];
+        });
+        return build30MinView(sortedDts, mwhMatrix, metric);
       }
 
       function weekStartMonday(iso) {
@@ -768,32 +908,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (d >= startDate && d <= endDate) idxs.push(i);
           }
           const xLabels = idxs.map((i) => recent30m.dts[i]);
-          const mwhMatrix = Array.from({ length: nU }, () => new Array(idxs.length).fill(null));
-          const cfMatrix = Array.from({ length: nU }, () => new Array(idxs.length).fill(null));
-          const totalMwh = new Array(idxs.length).fill(0);
-          const runningCounts = new Array(idxs.length).fill(0);
-
-          idxs.forEach((ti, outIdx) => {
-            for (let ui = 0; ui < nU; ui++) {
-              const v = recent30m.mwh[ui][ti];
-              if (v !== null) {
-                mwhMatrix[ui][outIdx] = v;
-                totalMwh[outIdx] += v;
-                if (v > 0) runningCounts[outIdx] += 1;
-                if (units[ui].cap) {
-                  cfMatrix[ui][outIdx] = Math.round((v / (units[ui].cap * 0.5)) * 1000) / 10;
-                }
-              }
-            }
-          });
-          return {
-            xLabels,
-            values: metric === "capacity_factor" ? cfMatrix : mwhMatrix,
-            mwhMatrix,
-            cfMatrix,
-            totalMwh: totalMwh.map((v) => Math.round(v * 10) / 10),
-            runningCounts,
-          };
+          const mwhMatrix = Array.from({ length: nU }, (_, ui) => idxs.map((ti) => recent30m.mwh[ui][ti]));
+          return build30MinView(xLabels, mwhMatrix, metric);
         }
 
         // Daily / Weekly / Monthly from daily table
@@ -871,17 +987,44 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       let lastView = null;
 
-      function renderAll() {
-        // Notice for 30min granularity
+      async function renderAll(adjustedNotice = "") {
+        const seq = ++renderSeq;
+        renderKPIs();
+
+        let view;
         if (state.gran === "30min") {
+          const baseNotice = `ℹ️ 30分粒度は全期間（${meta.first_date} 〜 ${meta.last_date}）から最大 ${MAX_30M_DAYS} 日間を表示できます。${adjustedNotice}`;
           elNotice.style.display = "block";
-          elNotice.textContent = `ℹ️ 30分粒度データは直近 ${meta.recent_30m_days} 日間（${meta.recent_30m_start} 〜 ${meta.last_date}）を収録しています。より長期を見る場合は「日別 / 週別 / 月別」をご利用ください。`;
+          elNotice.textContent = baseNotice;
+
+          if (state.startDate < meta.recent_30m_start) {
+            try {
+              view = await loadHistorical30MinView(
+                state.startDate,
+                state.endDate,
+                state.metric,
+                (y) => {
+                  if (seq === renderSeq) {
+                    elNotice.textContent = `⏳ ${y}年の30分データを読み込み・解凍中...（初回のみ数秒かかります）`;
+                  }
+                }
+              );
+              if (seq !== renderSeq) return;
+              elNotice.textContent = baseNotice;
+            } catch (err) {
+              if (seq !== renderSeq) return;
+              elNotice.textContent = `⚠️ 過去30分データの読み込みに失敗しました（ローカル直開き時はWeb版をご利用ください）: ${err.message}`;
+              view = computeViewData();
+            }
+          } else {
+            view = computeViewData();
+          }
         } else {
           elNotice.style.display = "none";
+          view = computeViewData();
         }
 
-        renderKPIs();
-        const view = computeViewData();
+        if (seq !== renderSeq) return;
         lastView = view;
         renderHeatmap(view);
         renderNational(view);
@@ -1087,11 +1230,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         btn.addEventListener("click", () => {
           state.gran = btn.dataset.val;
           document.querySelectorAll("#seg-gran button").forEach((b) => b.classList.toggle("active", b === btn));
-          // 30分粒度を選んだとき開始日が30日より前なら自動で直近7日に合わせる
-          if (state.gran === "30min" && state.startDate < meta.recent_30m_start) {
-            applyPreset(7);
+          let note = "";
+          if (state.gran === "30min") {
+            if (clamp30MinRange("end")) {
+              document.querySelectorAll("#seg-preset button").forEach((b) => b.classList.remove("active"));
+              note = ` （${MAX_30M_DAYS}日間に自動調整しました）`;
+            }
           }
-          renderAll();
+          renderAll(note);
         });
       });
 
@@ -1099,8 +1245,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         btn.addEventListener("click", () => {
           const val = btn.dataset.days;
           applyPreset(val);
-          // 全期間や1年を選んだときに30分粒度のままなら自動で日別に切替
-          if (state.gran === "30min" && (val === "all" || parseInt(val, 10) > meta.recent_30m_days)) {
+          // 7日超のプリセットを選んだときに30分粒度のままなら自動で日別に切替
+          if (state.gran === "30min" && (val === "all" || parseInt(val, 10) > MAX_30M_DAYS)) {
             state.gran = "D";
             document.querySelectorAll("#seg-gran button").forEach((b) => b.classList.toggle("active", b.dataset.val === "D"));
           }
@@ -1108,15 +1254,54 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
       });
 
-      [elStart, elEnd].forEach((input) => {
-        input.addEventListener("change", () => {
-          if (elStart.value && elEnd.value && elStart.value <= elEnd.value) {
-            state.startDate = elStart.value;
+      elStart.addEventListener("change", () => {
+        if (!elStart.value) return;
+        state.startDate = elStart.value;
+        let note = "";
+        if (state.gran === "30min") {
+          if (!elEnd.value || elEnd.value < state.startDate || diffDaysIso(state.startDate, elEnd.value) >= MAX_30M_DAYS) {
+            const maxEnd = shiftIsoDate(state.startDate, MAX_30M_DAYS - 1);
+            state.endDate = maxEnd > meta.last_date ? meta.last_date : maxEnd;
+            elEnd.value = state.endDate;
+            note = ` （開始日から${MAX_30M_DAYS}日間に自動調整しました）`;
+          } else {
             state.endDate = elEnd.value;
-            document.querySelectorAll("#seg-preset button").forEach((b) => b.classList.remove("active"));
-            renderAll();
           }
-        });
+        } else {
+          if (!elEnd.value || elEnd.value < state.startDate) {
+            state.endDate = state.startDate;
+            elEnd.value = state.endDate;
+          } else {
+            state.endDate = elEnd.value;
+          }
+        }
+        document.querySelectorAll("#seg-preset button").forEach((b) => b.classList.remove("active"));
+        renderAll(note);
+      });
+
+      elEnd.addEventListener("change", () => {
+        if (!elEnd.value) return;
+        state.endDate = elEnd.value;
+        let note = "";
+        if (state.gran === "30min") {
+          if (!elStart.value || elStart.value > state.endDate || diffDaysIso(elStart.value, state.endDate) >= MAX_30M_DAYS) {
+            const minStart = shiftIsoDate(state.endDate, -(MAX_30M_DAYS - 1));
+            state.startDate = minStart < meta.first_date ? meta.first_date : minStart;
+            elStart.value = state.startDate;
+            note = ` （終了日まで${MAX_30M_DAYS}日間に自動調整しました）`;
+          } else {
+            state.startDate = elStart.value;
+          }
+        } else {
+          if (!elStart.value || elStart.value > state.endDate) {
+            state.startDate = state.endDate;
+            elStart.value = state.startDate;
+          } else {
+            state.startDate = elStart.value;
+          }
+        }
+        document.querySelectorAll("#seg-preset button").forEach((b) => b.classList.remove("active"));
+        renderAll(note);
       });
 
       elPlant.addEventListener("change", () => {
