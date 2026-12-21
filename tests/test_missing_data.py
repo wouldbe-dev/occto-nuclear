@@ -1,5 +1,7 @@
 """欠測まわりの回帰テスト。実行: python -m unittest discover tests"""
 
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -102,6 +104,13 @@ class MissingDataTest(unittest.TestCase):
         ])
         mwh = dict(zip(p["daily"]["dates"], p["daily"]["mwh"][0]))
         self.assertEqual((mwh["2025-03-01"], mwh["2025-04-01"], mwh["2025-05-24"]), (None, 0, None))
+
+    def test_unregistered_unit_is_warned(self):
+        self.save(day_rows("2026-12-17", "新設", "1号機", FULL))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            build_data_payload(self.raw)
+        self.assertIn("::warning::定格出力が未登録の号機があります: 新設 1号機", out.getvalue())
 
     def test_blank_across_year_files(self):
         self.save(

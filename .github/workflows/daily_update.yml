@@ -44,10 +44,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: "pip"
@@ -89,6 +89,8 @@ jobs:
           else
             DATE_JST=$(TZ=Asia/Tokyo date +"%Y-%m-%d")
             git commit -m "data: OCCTO daily update ($DATE_JST) [skip ci]"
+            # 実行中に別のプッシュがあった場合に備え、最新の上に載せ直してから送る
+            git pull --rebase origin "${{ github.ref_name }}"
             git push
           fi
 
@@ -96,10 +98,10 @@ jobs:
         run: python scripts/build_site.py
 
       - name: Setup GitHub Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: "site"
 
@@ -113,7 +115,7 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         continue-on-error: true
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
       - name: Wait before retry
         if: ${{ steps.deployment.outcome == 'failure' }}
@@ -122,7 +124,7 @@ jobs:
       - name: Retry deploy
         id: retry
         if: ${{ steps.deployment.outcome == 'failure' }}
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
   # 公開まで終えたあとで、データの更新が止まっていないかを確認する
   check-fresh:
@@ -131,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout latest data
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ github.ref_name }}
 

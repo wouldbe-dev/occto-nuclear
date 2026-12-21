@@ -9,12 +9,12 @@
 - **完全自動の日次更新**：毎日 JST 06:00 に GitHub Actions が自動起動し、公表済みの最新データ（および過去の欠損日）を OCCTO から取得して年別圧縮 CSV（`data/raw/occto_YYYY.csv.gz`）に保存します。
 - **軽量アーカイブ**：200 MB 超あった SQLite DB を年別 gzip CSV に変換し、1 年あたり約 1.5〜2 MB（全期間でも約 5 MB）で Git 管理できます。
 - **サーバー不要のインタラクティブ HTML ダッシュボード**：
-  - 全国 KPI サマリー（最新日の総発電量・稼働基数・平均設備利用率・前日比）
+  - 全国 KPI サマリー（選択期間の総発電量・設備利用率、最新日の稼働基数・前日比）
   - 全国 原子力発電所 稼働ヒートマップ（北→南＋日本原電順、行クリックで詳細グラフと連動）
   - 全国合計 推移グラフ（総発電量 & 稼働基数）
   - 発電所別 詳細折れ線グラフ（号機別・定格 100% ライン付き）
-  - 指標切替（設備利用率 % / 発電量 MWh）、粒度切替（30分[直近30日] / 日別 / 週別 / 月別）、期間指定、表示中データの CSV ダウンロード
-- **ローカル単体でも閲覧可能**：`site/index.html` はサーバー不要で、ダブルクリックするだけでブラウザ表示できます。
+  - 指標切替（設備利用率 % / 発電量 MWh）、粒度切替（30分[全期間から最大7日間] / 日別 / 週別 / 月別）、期間指定、表示中データの CSV ダウンロード（`missing_hours` 列が 0 でない行は、欠測の分だけ発電量が少なくなっています）
+- **ローカル単体でも閲覧可能**：`site/index.html` はサーバー不要で、ダブルクリックするだけでブラウザ表示できます（グラフ描画ライブラリの読み込みにインターネット接続が必要です。30 日より前の 30 分表示は Web 版のみ対応）。
 
 ---
 
@@ -58,7 +58,7 @@ git push -u origin main
 # 1. 既存の SQLite DB から年別 CSV.gz へ移行（実施済み。既存データがあると中止します）
 python scripts/migrate_sqlite_to_csv.py
 
-# 2. OCCTO から差分データを取得（ローカルで実行する場合: requests, playwright が必要）
+# 2. OCCTO から差分データを取得（初回のみ: pip install -r requirements-ci.txt と playwright install chromium が必要）
 python scripts/fetch_occto.py --fill-gaps
 
 # 取得対象の日付範囲だけ確認（通信なし）
@@ -81,7 +81,6 @@ python scripts/build_site.py
 | `scripts/build_site.py` | `data/raw/` → `site/index.html` & `site/data/dashboard_data.js` の静的サイト生成 |
 | `.github/workflows/daily_update.yml` | 毎日 JST 06:00 実行の GitHub Actions ワークフロー |
 | `data/raw/occto_YYYY.csv.gz` | 蓄積された 30 分値生データ（年別 gzip 圧縮 CSV） |
-| `occto_dashboard.py` | 従来のローカル Dash アプリ（そのまま併用可能） |
 
 ---
 

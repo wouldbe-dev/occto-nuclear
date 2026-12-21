@@ -157,6 +157,11 @@ def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dic
     sorted_metas = sorted(label_to_meta.values(), key=lambda m: m["sort_key"])
     label_to_idx = {m["label"]: idx for idx, m in enumerate(sorted_metas)}
 
+    for meta in sorted_metas:
+        if not meta["capacity_mw"]:
+            # GitHub Actions では実行結果の画面に警告として表示される
+            print(f"::warning::定格出力が未登録の号機があります: {meta['label']}（occto_core.py の NUCLEAR_MASTER に追加してください）")
+
     first_date_str = min(all_dates_set)
     last_date_str = max(all_dates_set)
     first_d = date.fromisoformat(first_date_str)
@@ -302,7 +307,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow, noarchive" />
   <title>原子力発電実績ダッシュボード | OCCTO Archive</title>
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"
+    integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous"></script>
   <style>
     :root {
       --bg: #0b0f17;
@@ -652,6 +658,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
 
+      if (!window.Plotly) {
+        document.body.innerHTML = "<p style='padding:24px;color:#f87171;'>グラフ描画ライブラリ (Plotly) を読み込めませんでした。インターネット接続を確認して再読み込みしてください。</p>";
+        return;
+      }
+
       const { meta, units, unitKeyMap = {}, plants, daily, recent30m, missingRuns = [], rawFiles = [] } = DATA;
       const MAX_30M_DAYS = meta.max_30m_days || 7;
       const yearCsvCache = new Map();
@@ -730,6 +741,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return missingRuns.some(([u, start, end]) => u === ui && dt >= start && dt <= end);
       }
 
+      // 手入力された範囲外の日付を収録期間内に収める
+      function clampToRecorded(el) {
+        if (el.value < meta.first_date) el.value = meta.first_date;
+        else if (el.value > meta.last_date) el.value = meta.last_date;
+      }
+
       function clamp30MinRange(anchor) {
         if (diffDaysIso(state.startDate, state.endDate) < MAX_30M_DAYS) return false;
         if (anchor === "start") {
@@ -751,6 +768,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const totalMwh = new Array(nT).fill(0);
         const runningCounts = new Array(nT).fill(0);
         const missingUnits = new Array(nT).fill(0);
+        const missingHoursMatrix = Array.from({ length: nU }, () => new Array(nT).fill(0));
 
         for (let ti = 0; ti < nT; ti++) {
           for (let ui = 0; ui < nU; ui++) {
@@ -763,6 +781,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               }
             } else if (xLabels[ti].slice(0, 10) >= units[ui].first) {
               missingUnits[ti] += 1;
+              missingHoursMatrix[ui][ti] = 0.5;
             }
           }
         }
@@ -774,6 +793,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           totalMwh: totalMwh.map((v) => Math.round(v * 10) / 10),
           runningCounts,
           missingUnits,
+          missingHoursMatrix,
         };
       }
 
@@ -1049,6 +1069,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const totalMwh = new Array(xLabels.length).fill(0);
         const runningCounts = new Array(xLabels.length).fill(0);
         const missingUnits = new Array(xLabels.length).fill(0);
+        const missingHoursMatrix = Array.from({ length: nU }, () => new Array(xLabels.length).fill(0));
 
         xLabels.forEach((bKey, bi) => {
           const dayIdxs = buckets.get(bKey);
@@ -1084,7 +1105,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 count += 1;
               }
             });
-            if (dayIdxs.some((di) => missingHours(ui, di) > 0)) missingUnits[bi] += 1;
+            const lost = dayIdxs.reduce((sum, di) => sum + missingHours(ui, di), 0);
+            missingHoursMatrix[ui][bi] = lost;
+            if (lost > 0) missingUnits[bi] += 1;
             if (count > 0) {
               const mwhRounded = Math.round(sumMwh * 10) / 10;
               mwhMatrix[ui][bi] = mwhRounded;
@@ -1104,6 +1127,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           totalMwh: totalMwh.map((v) => Math.round(v * 10) / 10),
           runningCounts,
           missingUnits,
+          missingHoursMatrix,
         };
       }
 
@@ -1393,6 +1417,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       elStart.addEventListener("change", () => {
         if (!elStart.value) return;
+        clampToRecorded(elStart);
         state.startDate = elStart.value;
         let note = "";
         if (state.gran === "30min") {
@@ -1418,6 +1443,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       elEnd.addEventListener("change", () => {
         if (!elEnd.value) return;
+        clampToRecorded(elEnd);
         state.endDate = elEnd.value;
         let note = "";
         if (state.gran === "30min") {
@@ -1448,7 +1474,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       document.getElementById("btn-csv").addEventListener("click", () => {
         if (!lastView) return;
-        const rows = [["datetime", "company", "plant", "unit", "label", "capacity_mw", "energy_mwh", "capacity_factor_pct"]];
+        const rows = [["datetime", "company", "plant", "unit", "label", "capacity_mw", "energy_mwh", "capacity_factor_pct", "missing_hours"]];
         for (let xi = 0; xi < lastView.xLabels.length; xi++) {
           const dt = lastView.xLabels[xi];
           for (let ui = 0; ui < units.length; ui++) {
@@ -1464,6 +1490,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               u.cap ?? "",
               m ?? "",
               c ?? "",
+              lastView.missingHoursMatrix[ui][xi],
             ]);
           }
         }
