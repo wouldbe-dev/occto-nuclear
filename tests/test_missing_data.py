@@ -5,13 +5,24 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 import fetch_occto
 from build_site import build_data_payload
-from occto_core import find_incomplete_days, format_slot_dt, read_year_csv, upsert_records_by_business_year, year_csv_path
+from migrate_sqlite_to_csv import migrate
+from occto_core import (
+    find_incomplete_days,
+    format_slot_dt,
+    make_output_safe,
+    read_year_csv,
+    upsert_records_by_business_year,
+    year_csv_path,
+)
+
+make_output_safe()
 
 FULL = 440000.0  # 高浜（定格 826〜870MW）のほぼ定格出力 (kWh/30分)
 
@@ -100,6 +111,33 @@ class MissingDataTest(unittest.TestCase):
         self.assertEqual(
             build_data_payload(self.raw)["missingRuns"], [[0, "2025-12-31 20:30", "2026-01-01 02:00"]]
         )
+
+
+class SafetyTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.raw = Path(tmp.name)
+        upsert_records_by_business_year(day_rows("2026-12-20", "高浜", "１号機", FULL), self.raw)
+
+    def test_check_fresh(self):
+        fetch_occto.check_fresh(self.raw, date(2026, 12, 23))
+        with self.assertRaises(RuntimeError):
+            fetch_occto.check_fresh(self.raw, date(2026, 12, 24))
+
+    def test_empty_response_is_error(self):
+        with (
+            mock.patch.dict(sys.modules, {"requests": mock.MagicMock()}),
+            mock.patch.object(fetch_occto, "acquire_occto_cookie", return_value=""),
+            mock.patch.object(fetch_occto, "fetch_chunk", return_value=[]),
+            mock.patch.object(fetch_occto.time, "sleep"),
+            self.assertRaises(RuntimeError),
+        ):
+            fetch_occto.run_fetch(self.raw, "update", True, None, date(2026, 12, 21), False)
+
+    def test_migrate_refuses_to_overwrite(self):
+        with self.assertRaises(SystemExit):
+            migrate(self.raw / "none.db", self.raw)
 
 
 if __name__ == "__main__":

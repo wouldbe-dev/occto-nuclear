@@ -27,6 +27,7 @@ from occto_core import (
     SYSTEM_START_DATE,
     find_incomplete_days,
     format_slot_dt,
+    make_output_safe,
     normalize_plant_name,
     parse_slot_value,
     upsert_records_by_business_year,
@@ -35,6 +36,9 @@ from occto_core import (
 JST = timezone(timedelta(hours=9))
 CHUNK_DAYS = 7
 REFETCH_DAYS = 14
+# 前日分は当日 15:30 頃に公表されるため、朝の実行では 2 日前が最新になる。
+# 公表が 1 日遅れることも見込み、最新データ日がこの日数以上前なら異常とみなす
+STALE_DAYS = 4
 REQUEST_DELAY_SEC = 1.5
 MAX_RETRIES = 3
 
@@ -249,8 +253,24 @@ def run_fetch(
             print(f"💾 保存完了: {summary}")
             buffered.clear()
 
+    if total_saved_records == 0 and date_from is None:
+        # 直近 14 日分を含むのに 1 件も無いのは、サイトの仕様変更などが疑われる
+        raise RuntimeError("OCCTO の応答にデータが 1 件もありませんでした。サイトの仕様変更などを確認してください。")
+
     print(f"✅ 同期完了（取得レコード計 {total_saved_records:,} 件）")
     return total_saved_records
+
+
+def check_fresh(raw_dir: Path, today: date | None = None) -> None:
+    """最新データ日が古すぎる場合は RuntimeError を送出する。"""
+    today = today or datetime.now(JST).date()
+    latest, _ = find_incomplete_days(raw_dir)
+    if latest is None:
+        raise RuntimeError("データがありません。")
+    age = (today - latest).days
+    if age >= STALE_DAYS:
+        raise RuntimeError(f"最新データが {latest}（{age} 日前）のまま更新されていません。")
+    print(f"✅ 最新データ日: {latest}（{age} 日前）")
 
 
 def parse_date(s: str | None) -> date | None:
@@ -267,7 +287,13 @@ def main() -> None:
     parser.add_argument("--to", dest="date_to", type=parse_date, default=None, help="終了日 (YYYY-MM-DD)")
     parser.add_argument("--raw-dir", type=Path, default=DATA_RAW_DIR, help="年別 CSV.gz の保存先")
     parser.add_argument("--dry-run", action="store_true", help="取得対象範囲の確認のみ行い通信しない")
+    parser.add_argument("--check-fresh", action="store_true", help="取得はせず、最新データ日が古すぎないかだけ確認する")
     args = parser.parse_args()
+    make_output_safe()
+
+    if args.check_fresh:
+        check_fresh(args.raw_dir)
+        return
 
     run_fetch(
         raw_dir=args.raw_dir,

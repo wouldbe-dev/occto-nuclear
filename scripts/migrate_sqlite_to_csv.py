@@ -20,6 +20,8 @@ sys.path.insert(0, str(ROOT))
 from occto_core import (
     DATA_RAW_DIR,
     SLOTS_PER_DAY,
+    list_year_files,
+    make_output_safe,
     normalize_plant_name,
     slot_dt_to_business_date,
     write_year_csv,
@@ -27,7 +29,13 @@ from occto_core import (
 )
 
 
-def migrate(db_path: Path, raw_dir: Path) -> None:
+def migrate(db_path: Path, raw_dir: Path, force: bool = False) -> None:
+    existing = list_year_files(raw_dir)
+    if existing and not force:
+        raise SystemExit(
+            f"{raw_dir} にはすでに {len(existing)} 件の年別データがあります。\n"
+            "移行すると古い DB の内容で上書きされるため中止しました（上書きする場合は --force を指定）。"
+        )
     if not db_path.exists():
         raise FileNotFoundError(f"SQLite DB が見つかりません: {db_path}")
 
@@ -67,7 +75,7 @@ def migrate(db_path: Path, raw_dir: Path) -> None:
         out_path = year_csv_path(year, raw_dir)
         write_year_csv(out_path, records)
         size_mb = out_path.stat().st_size / (1024 * 1024)
-        print(f"  ✅ {out_path.relative_to(ROOT)} : {len(records):,} 行 ({size_mb:.2f} MB)")
+        print(f"  ✅ {out_path} : {len(records):,} 行 ({size_mb:.2f} MB)")
 
     # 欠損日（48スロット未満の日）も報告しておく
     incomplete = sorted(
@@ -85,8 +93,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="occto_data.db を年別 gzip CSV に移行する")
     parser.add_argument("--db", type=Path, default=ROOT / "occto_data.db", help="移行元 SQLite DB")
     parser.add_argument("--out-dir", type=Path, default=DATA_RAW_DIR, help="出力先ディレクトリ")
+    parser.add_argument("--force", action="store_true", help="既存の年別データがあっても上書きする")
     args = parser.parse_args()
-    migrate(args.db, args.out_dir)
+    make_output_safe()
+    migrate(args.db, args.out_dir, args.force)
 
 
 if __name__ == "__main__":

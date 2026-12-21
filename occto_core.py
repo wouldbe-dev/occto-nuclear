@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import gzip
 import re
+import sys
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -137,6 +138,13 @@ PLANT_MASTER_MAP = {p["plant"]: p for p in NUCLEAR_MASTER}
 PLANT_SORT_IDX = {plant: idx for idx, plant in enumerate(SORT_ORDER)}
 
 _FULLWIDTH_TRANS = str.maketrans("０１２３４５６７８９", "0123456789")
+
+
+def make_output_safe() -> None:
+    """出力先の文字コードで表せない文字（Windows でリダイレクトしたときの絵文字など）で停止しないようにする。"""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
 
 def normalize_plant_name(raw_name: str) -> str:

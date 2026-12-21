@@ -30,6 +30,7 @@ from occto_core import (
     SLOTS_PER_DAY,
     get_unit_meta,
     list_year_files,
+    make_output_safe,
     slot_dt_to_business_date,
 )
 
@@ -638,7 +639,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </section>
 
     <footer>
-      出典: <a href="https://hatsuden-kokai.occto.or.jp/hks-web-public/disclaimer-agree" target="_blank" rel="noopener">電力広域的運営推進機関（OCCTO）発電実績公開システム</a> ・ 定格出力は JANSI 公表値に基づく
+      出典: <a href="https://hatsuden-kokai.occto.or.jp/hks-web-public/disclaimer-agree" target="_blank" rel="noopener">電力広域的運営推進機関（OCCTO）発電実績公開システム</a>の公開データを編集・加工して作成（同機関が作成したものではありません） ・ 定格出力は JANSI 公表値に基づく
     </footer>
   </div>
 
@@ -1553,8 +1554,8 @@ def build_site(raw_dir: Path, site_dir: Path, recent_days: int = RECENT_30M_DAYS
 
     js_kb = data_js_path.stat().st_size / 1024
     print(f"✅ 静的サイト生成完了:")
-    print(f"   - {html_path.relative_to(ROOT)}")
-    print(f"   - {data_js_path.relative_to(ROOT)} ({js_kb:.1f} KB)")
+    print(f"   - {html_path}")
+    print(f"   - {data_js_path} ({js_kb:.1f} KB)")
     print(f"   - 生データコピー: {len(raw_files)} ファイル ({', '.join(f['year'] for f in raw_files)})")
     print(f"   - 収録期間: {payload['meta']['first_date']} 〜 {payload['meta']['last_date']} ({payload['meta']['total_days']}日 / {payload['meta']['total_units']}号機)")
 
@@ -1565,6 +1566,7 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=SITE_DIR, help="出力先サイトディレクトリ")
     parser.add_argument("--recent-days", type=int, default=RECENT_30M_DAYS, help="30分粒度の収録日数 (default: 30)")
     args = parser.parse_args()
+    make_output_safe()
     build_site(args.raw_dir, args.out_dir, recent_days=args.recent_days)
 
 

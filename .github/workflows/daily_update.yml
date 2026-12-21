@@ -2,7 +2,7 @@ name: Daily OCCTO Update & Deploy Pages
 
 on:
   schedule:
-    # UTC 21:00 = JST 06:00（毎日朝6時に前日分の実績を自動取得・グラフ更新）
+    # UTC 21:00 = JST 06:00（毎日朝6時に公表済みの最新実績を自動取得・グラフ更新）
     - cron: "0 21 * * *"
   workflow_dispatch:
     inputs:
@@ -53,11 +53,21 @@ jobs:
           cache: "pip"
           cache-dependency-path: "requirements-ci.txt"
 
+      - name: Run tests
+        run: python -m unittest discover tests
+
       - name: Install CI dependencies
         if: ${{ github.event_name != 'push' && inputs.skip_fetch != true }}
         run: |
-          pip install -r requirements-ci.txt
-          playwright install chromium --with-deps
+          # 一時的な通信障害に備えて 3 回まで試す
+          for i in 1 2 3; do
+            if pip install -r requirements-ci.txt && playwright install chromium --with-deps; then
+              exit 0
+            fi
+            echo "インストール失敗 ($i/3)"
+            sleep $((i * 20))
+          done
+          exit 1
 
       - name: Fetch latest OCCTO nuclear generation data
         if: ${{ github.event_name != 'push' && inputs.skip_fetch != true }}
@@ -98,8 +108,32 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.retry.outputs.page_url }}
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+
+      - name: Wait before retry
+        if: ${{ steps.deployment.outcome == 'failure' }}
+        run: sleep 60
+
+      - name: Retry deploy
+        id: retry
+        if: ${{ steps.deployment.outcome == 'failure' }}
+        uses: actions/deploy-pages@v4
+
+  # 公開まで終えたあとで、データの更新が止まっていないかを確認する
+  check-fresh:
+    needs: deploy
+    if: ${{ github.event_name != 'push' && inputs.skip_fetch != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout latest data
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Check data freshness
+        run: python3 scripts/fetch_occto.py --check-fresh
