@@ -23,9 +23,11 @@ sys.path.insert(0, str(ROOT))
 
 from occto_core import (
     DATA_RAW_DIR,
+    KNOWN_OUTAGES,
     KWH_PER_MWH,
     SITE_DIR,
     SLOT_HOURS,
+    SLOTS_PER_DAY,
     get_unit_meta,
     list_year_files,
     slot_dt_to_business_date,
@@ -33,6 +35,63 @@ from occto_core import (
 
 JST = timezone(timedelta(hours=9))
 RECENT_30M_DAYS = 30
+# 空欄の前後がどちらも定格のこの割合以上なら「停止」ではなく「欠測」とみなす
+MISSING_NEIGHBOR_RATIO = 0.5
+
+
+class BlankClassifier:
+    """1 号機分のコマを時刻順に受け取り、空欄を「停止 (0)」と「欠測」に振り分ける。
+
+    OCCTO では停止中の号機も空欄で公表されることがあり、空欄だけでは区別できない。
+    原子炉は 30 分で 0 から定格近くへは戻れないため、空欄の直前と直後がどちらも
+    高出力なら欠測と判断する。それ以外（出力降下後の空欄など）は停止とみなす。
+    known_outages（公表資料で確認済みの停止期間）に入る空欄は、常に停止とする。
+    """
+
+    def __init__(self, capacity_mw: float | None, known_outages: List[Tuple[str, str]] | None = None) -> None:
+        self.known_outages = known_outages or []
+        self.threshold = capacity_mw * KWH_PER_MWH * SLOT_HOURS * MISSING_NEIGHBOR_RATIO if capacity_mw else None
+        self.last_value: float | None = None
+        self.pending: List[str] = []
+        self.missing_runs: List[Tuple[str, str]] = []
+
+    def feed(self, dt_str: str, value: float | None) -> List[str]:
+        """1 コマ分を渡す。「停止」と確定した空欄コマの時刻リストを返す。"""
+        if value is None:
+            self.pending.append(dt_str)
+            return []
+        blanks, self.pending = self.pending, []
+        prev, self.last_value = self.last_value, value
+        if (
+            blanks
+            and self.threshold is not None
+            and prev is not None
+            and prev >= self.threshold
+            and value >= self.threshold
+        ):
+            stopped: List[str] = []
+            run: List[str] = []
+            for blank_dt in blanks:
+                if any(start <= blank_dt <= end for start, end in self.known_outages):
+                    stopped.append(blank_dt)
+                    if run:
+                        self.missing_runs.append((run[0], run[-1]))
+                        run = []
+                else:
+                    run.append(blank_dt)
+            if run:
+                self.missing_runs.append((run[0], run[-1]))
+            return stopped
+        return blanks
+
+    def finish(self) -> List[str]:
+        """末尾まで続く空欄は、続報が出るまで停止とみなす。"""
+        blanks, self.pending = self.pending, []
+        return blanks
+
+    def is_missing(self, dt_str: str) -> bool:
+        return any(start <= dt_str <= end for start, end in self.missing_runs)
+
 
 
 def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dict:
@@ -47,6 +106,8 @@ def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dic
     daily_kwh: Dict[Tuple[str, str], float] = defaultdict(float)
     # daily_slot_count[(label, bdate)] = その号機のその日のレコード数
     daily_slot_count: Dict[Tuple[str, str], int] = defaultdict(int)
+    classifiers: Dict[str, BlankClassifier] = {}
+    first_date_by_label: Dict[str, str] = {}
     all_dates_set: set[str] = set()
 
     # 1パス目: 全期間の日次集計と最新日の特定
@@ -67,9 +128,22 @@ def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dic
                 label = meta["label"]
                 bdate = slot_dt_to_business_date(dt_str)
                 all_dates_set.add(bdate)
-                val = float(val_s) if val_s != "0" else 0.0
-                daily_kwh[(label, bdate)] += val
-                daily_slot_count[(label, bdate)] += 1
+                first_date_by_label.setdefault(label, bdate)
+                classifier = classifiers.get(label)
+                if classifier is None:
+                    classifier = classifiers[label] = BlankClassifier(
+                        meta["capacity_mw"], KNOWN_OUTAGES.get((meta["plant"], meta["unit"]))
+                    )
+                val = float(val_s) if val_s else None
+                if val is not None:
+                    daily_kwh[(label, bdate)] += val
+                    daily_slot_count[(label, bdate)] += 1
+                for blank_dt in classifier.feed(dt_str, val):
+                    daily_slot_count[(label, slot_dt_to_business_date(blank_dt))] += 1
+
+    for label, classifier in classifiers.items():
+        for blank_dt in classifier.finish():
+            daily_slot_count[(label, slot_dt_to_business_date(blank_dt))] += 1
 
     if not all_dates_set:
         raise RuntimeError("有効なデータ行がありませんでした。")
@@ -97,23 +171,20 @@ def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dic
     n_units = len(sorted_metas)
     n_dates = len(dates)
 
-    # 日次 MWh 行列 (units x dates) と日次有効時間行列
-    # 通常は 48 スロット (24h) なので、容量計算用に日次スロット数が48未満の異常日だけ補正テーブルに持つ
+    # 日次 MWh 行列 (units x dates)。有効コマが 1 つもない日は null。
+    # 一部のコマだけ欠けた日は、有効時間を partial_hours["号機idx|日付idx"] に持つ（それ以外は 24h）
     daily_mwh: List[List[float | None]] = [[None] * n_dates for _ in range(n_units)]
-    daily_hours: List[float] = [24.0] * n_dates
+    partial_hours: Dict[str, float] = {}
 
     for d_idx, d_str in enumerate(dates):
-        max_slots = 0
         for u_idx, meta in enumerate(sorted_metas):
             label = meta["label"]
             cnt = daily_slot_count.get((label, d_str), 0)
             if cnt > 0:
                 mwh = round(daily_kwh[(label, d_str)] / KWH_PER_MWH, 1)
                 daily_mwh[u_idx][d_idx] = 0 if mwh == 0.0 else mwh
-                if cnt > max_slots:
-                    max_slots = cnt
-        if 0 < max_slots < 48:
-            daily_hours[d_idx] = round(max_slots * SLOT_HOURS, 1)
+                if cnt < SLOTS_PER_DAY:
+                    partial_hours[f"{u_idx}|{d_idx}"] = cnt * SLOT_HOURS
 
     # 2パス目: 直近 recent_days 日分の 30分値データを抽出
     recent_start_d = max(first_d, last_d - timedelta(days=recent_days - 1))
@@ -141,7 +212,9 @@ def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dic
                 meta = unit_key_to_meta[(plant, raw_unit)]
                 u_idx = label_to_idx[meta["label"]]
                 recent_dts_set.add(dt_str)
-                val = float(val_s) if val_s != "0" else 0.0
+                if not val_s and classifiers[meta["label"]].is_missing(dt_str):
+                    continue
+                val = float(val_s) if val_s else 0.0
                 recent_slots_map[(u_idx, dt_str)] = val
 
     recent_dts = sorted(recent_dts_set)
@@ -178,6 +251,7 @@ def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dic
             "label": m["label"],
             "cap": m["capacity_mw"],
             "active": m["active"],
+            "first": first_date_by_label[m["label"]],
         }
         for m in sorted_metas
     ]
@@ -204,9 +278,15 @@ def build_data_payload(raw_dir: Path, recent_days: int = RECENT_30M_DAYS) -> dic
         "plants": plants_order,
         "daily": {
             "dates": dates,
-            "hours": daily_hours,
+            "partialHours": partial_hours,
             "mwh": daily_mwh,
         },
+        # 空欄のうち欠測と判定した区間 [号機idx, 開始dt, 終了dt]
+        "missingRuns": [
+            [label_to_idx[label], start, end]
+            for label, classifier in classifiers.items()
+            for start, end in classifier.missing_runs
+        ],
         "recent30m": {
             "dts": recent_dts,
             "mwh": recent_mwh,
@@ -533,7 +613,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <section class="card">
       <div class="section-head">
         <h2>🗺️ 全国 原子力発電所 稼働ヒートマップ</h2>
-        <span class="hint">北から南＋日本原電順 ／ 行をクリックすると下の発電所別詳細が切り替わります</span>
+        <span class="hint">北から南＋日本原電順 ／ 濃い青ほど高出力・背景色のままの部分は欠測 ／ 行をクリックすると下の発電所別詳細が切り替わります</span>
       </div>
       <div id="heatmap-chart" class="chart-box"></div>
     </section>
@@ -571,11 +651,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
 
-      const { meta, units, unitKeyMap = {}, plants, daily, recent30m, rawFiles = [] } = DATA;
+      const { meta, units, unitKeyMap = {}, plants, daily, recent30m, missingRuns = [], rawFiles = [] } = DATA;
       const MAX_30M_DAYS = meta.max_30m_days || 7;
       const yearCsvCache = new Map();
       const rawFileByYear = new Map(rawFiles.map((f) => [String(f.year), f]));
       let renderSeq = 0;
+      // Plotly.js には "GnBu" という名前の配色が無いため、値で指定する（濃い青ほど高出力）
+      const HEAT_COLORS = [
+        [0, "#f7fcf0"], [0.125, "#e0f3db"], [0.25, "#ccebc5"], [0.375, "#a8ddb5"], [0.5, "#7bccc4"],
+        [0.625, "#4eb3d3"], [0.75, "#2b8cbe"], [0.875, "#0868ac"], [1, "#084081"],
+      ];
       const state = {
         metric: "capacity_factor", // "capacity_factor" | "energy"
         gran: "D",                 // "30min" | "D" | "W" | "M"
@@ -629,6 +714,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return Math.round((b - a) / 86400000);
       }
 
+      // その日の有効時間 (h)。行が無い日は 0、一部のコマだけ欠けた日は 24 未満
+      function validHours(ui, di) {
+        if (daily.mwh[ui][di] === null) return 0;
+        return daily.partialHours[`${ui}|${di}`] ?? 24;
+      }
+
+      // 欠測時間 (h)。その号機の公表開始前は欠測に数えない
+      function missingHours(ui, di) {
+        return daily.dates[di] < units[ui].first ? 0 : 24 - validHours(ui, di);
+      }
+
+      function isMissingSlot(ui, dt) {
+        return missingRuns.some(([u, start, end]) => u === ui && dt >= start && dt <= end);
+      }
+
       function clamp30MinRange(anchor) {
         if (diffDaysIso(state.startDate, state.endDate) < MAX_30M_DAYS) return false;
         if (anchor === "start") {
@@ -649,6 +749,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const cfMatrix = Array.from({ length: nU }, () => new Array(nT).fill(null));
         const totalMwh = new Array(nT).fill(0);
         const runningCounts = new Array(nT).fill(0);
+        const missingUnits = new Array(nT).fill(0);
 
         for (let ti = 0; ti < nT; ti++) {
           for (let ui = 0; ui < nU; ui++) {
@@ -659,6 +760,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               if (units[ui].cap) {
                 cfMatrix[ui][ti] = Math.round((v / (units[ui].cap * 0.5)) * 1000) / 10;
               }
+            } else if (xLabels[ti].slice(0, 10) >= units[ui].first) {
+              missingUnits[ti] += 1;
             }
           }
         }
@@ -669,6 +772,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           cfMatrix,
           totalMwh: totalMwh.map((v) => Math.round(v * 10) / 10),
           runningCounts,
+          missingUnits,
         };
       }
 
@@ -732,7 +836,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (ui === undefined) continue;
 
             const valKwh = parseFloat(line.slice(c3 + 1));
-            const valMwh = Number.isFinite(valKwh) ? Math.round((valKwh / 1000) * 100) / 100 : 0;
+            let valMwh;
+            if (Number.isFinite(valKwh)) valMwh = Math.round((valKwh / 1000) * 100) / 100;
+            else valMwh = isMissingSlot(ui, dt) ? null : 0; // 空欄: 欠測でなければ停止
 
             let arr = slotRows.get(dt);
             if (!arr) {
@@ -772,19 +878,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let validDays = 0;
         let totalPeriodHours = 0;
         let sumDailyRunning = 0;
+        let sumMissingHours = 0;
 
         for (let di = 0; di < daily.dates.length; di++) {
           const d = daily.dates[di];
           if (d < startDate || d > endDate) continue;
-          const h = daily.hours[di] || 24;
           let dayHasAny = false;
           let dayRunning = 0;
           for (let ui = 0; ui < nU; ui++) {
             const v = daily.mwh[ui][di];
+            sumMissingHours += missingHours(ui, di);
             if (v !== null) {
               dayHasAny = true;
               unitSumMwh[ui] += v;
-              unitSumHours[ui] += h;
+              unitSumHours[ui] += validHours(ui, di);
               if (v > 0) {
                 unitEverRan[ui] = true;
                 dayRunning += 1;
@@ -793,7 +900,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
           if (dayHasAny) {
             validDays += 1;
-            totalPeriodHours += h;
+            totalPeriodHours += 24;
             sumDailyRunning += dayRunning;
           }
         }
@@ -834,7 +941,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.getElementById("kpi-range").textContent = `${startDate} 〜 ${endDate}`;
         document.getElementById("kpi-total-mwh").textContent = `${Math.round(periodTotalMwh).toLocaleString()} MWh`;
         document.getElementById("kpi-avg-mw").textContent =
-          `平均出力 ${Math.round(avgMw).toLocaleString()} MW（1日平均 ${Math.round(avgDailyMwh).toLocaleString()} MWh / ${validDays}日）`;
+          `平均出力 ${Math.round(avgMw).toLocaleString()} MW（1日平均 ${Math.round(avgDailyMwh).toLocaleString()} MWh / ${validDays}日）` +
+          (sumMissingHours > 0 ? ` ⚠️ 欠測 延べ${sumMissingHours.toLocaleString()}基・時間を含まない` : "");
 
         document.getElementById("kpi-active-cf").textContent = `${activeCf.toFixed(1)} %`;
         document.getElementById("kpi-active-sub").textContent =
@@ -850,7 +958,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const lastDate = daily.dates[lastIdx];
         let latestMwh = 0;
         let prevMwh = 0;
+        let cmpMwh = 0;
+        let cmpExcluded = 0;
         let latestRunning = 0;
+        let latestMissing = 0;
         for (let ui = 0; ui < nU; ui++) {
           const v = daily.mwh[ui][lastIdx];
           const pv = prevIdx >= 0 ? daily.mwh[ui][prevIdx] : null;
@@ -858,18 +969,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             latestMwh += v;
             if (v > 0) latestRunning += 1;
           }
-          if (pv !== null) prevMwh += pv;
+          if (missingHours(ui, lastIdx) > 0) latestMissing += 1;
+          // 前日比は、両日とも 24 時間分そろっている号機だけで比べる
+          if (prevIdx >= 0 && validHours(ui, lastIdx) === 24 && validHours(ui, prevIdx) === 24) {
+            cmpMwh += v;
+            prevMwh += pv;
+          } else if (prevIdx >= 0) {
+            cmpExcluded += 1;
+          }
         }
         document.getElementById("kpi-latest-date").textContent = lastDate;
         document.getElementById("kpi-latest-units").textContent = `${latestRunning} / ${nU} 基稼働`;
         let diffText = "";
         if (prevIdx >= 0 && prevMwh > 0) {
-          const pct = ((latestMwh - prevMwh) / prevMwh) * 100;
+          const pct = ((cmpMwh - prevMwh) / prevMwh) * 100;
           const sign = pct >= 0 ? "+" : "";
-          diffText = `（前日比 ${sign}${pct.toFixed(1)}%）`;
+          diffText = `（前日比 ${sign}${pct.toFixed(1)}%${cmpExcluded > 0 ? `・欠測の${cmpExcluded}基を除く` : ""}）`;
         }
         document.getElementById("kpi-latest-sub").textContent =
-          `${Math.round(latestMwh).toLocaleString()} MWh ${diffText}`;
+          `${Math.round(latestMwh).toLocaleString()} MWh ${diffText}` + (latestMissing > 0 ? ` ⚠️ ${latestMissing}基に欠測あり` : "");
       }
 
       // Populate plant selector (default to first plant currently running on latest day)
@@ -929,6 +1047,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const cfMatrix = Array.from({ length: nU }, () => new Array(xLabels.length).fill(null));
         const totalMwh = new Array(xLabels.length).fill(0);
         const runningCounts = new Array(xLabels.length).fill(0);
+        const missingUnits = new Array(xLabels.length).fill(0);
 
         xLabels.forEach((bKey, bi) => {
           const dayIdxs = buckets.get(bKey);
@@ -960,10 +1079,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               const v = daily.mwh[ui][di];
               if (v !== null) {
                 sumMwh += v;
-                sumHours += daily.hours[di] || 24;
+                sumHours += validHours(ui, di);
                 count += 1;
               }
             });
+            if (dayIdxs.some((di) => missingHours(ui, di) > 0)) missingUnits[bi] += 1;
             if (count > 0) {
               const mwhRounded = Math.round(sumMwh * 10) / 10;
               mwhMatrix[ui][bi] = mwhRounded;
@@ -982,6 +1102,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           cfMatrix,
           totalMwh: totalMwh.map((v) => Math.round(v * 10) / 10),
           runningCounts,
+          missingUnits,
         };
       }
 
@@ -1036,13 +1157,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         // Plotly heatmap plots row 0 at bottom, so reverse to keep North at top
         const revIndices = units.map((_, i) => i).reverse();
         const yLabels = revIndices.map((i) => units[i].label);
-        const z = revIndices.map((i) => view.values[i].map((v) => (v === null ? 0 : v)));
+        const z = revIndices.map((i) => view.values[i]);
         const customdata = revIndices.map((i) =>
           view.xLabels.map((_, xi) => {
             const m = view.mwhMatrix[i][xi];
             const c = view.cfMatrix[i][xi];
             return [
-              m === null ? "欠損" : `${m.toLocaleString()} MWh`,
+              m === null ? "欠測" : `${m.toLocaleString()} MWh`,
               c === null ? "-" : `${c.toFixed(1)} %`,
               units[i].cap ? `${units[i].cap.toLocaleString()} MW` : "未登録",
               units[i].plant,
@@ -1056,7 +1177,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           y: yLabels,
           z,
           customdata,
-          colorscale: "GnBu",
+          colorscale: HEAT_COLORS,
           zmin: 0,
           zmax: isCF ? 100 : undefined,
           colorbar: {
@@ -1126,6 +1247,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             hovertemplate: "%{y:.1f} 基<extra>稼働基数</extra>",
           },
         ];
+        // 欠測がある区間は合計が実際より少なくなるため、印を付けて知らせる
+        const missingIdx = view.xLabels.map((_, i) => i).filter((i) => view.missingUnits[i] > 0);
+        if (missingIdx.length > 0) {
+          traces.push({
+            type: "scatter",
+            mode: "markers",
+            name: "欠測あり（合計は過少）",
+            x: missingIdx.map((i) => view.xLabels[i]),
+            y: missingIdx.map((i) => view.totalMwh[i]),
+            customdata: missingIdx.map((i) => view.missingUnits[i]),
+            marker: { color: "#f87171", size: 7, symbol: "x" },
+            yaxis: "y",
+            hovertemplate: "%{customdata} 基<extra>欠測あり</extra>",
+          });
+        }
 
         const layout = {
           paper_bgcolor: "rgba(0,0,0,0)",

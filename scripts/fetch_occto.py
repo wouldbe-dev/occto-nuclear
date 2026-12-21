@@ -4,7 +4,9 @@
 - GitHub Actions (UTC 環境) でもズレないよう、日付判定は常に JST (UTC+9) 基準で行う。
 - OCCTO 1日分は 00:30〜24:00 の 48 コマ（旧コードの 24:30 ゴミ書き込みバグを修正済み）。
 - サーバー負荷軽減のため、7日チャンク間に 1.5 秒の待機時間を設ける。
-- --fill-gaps 指定時、途中にスロット不足の日（例: 過去の手動更新時の欠損）も自動補完する。
+- 直近 14 日分は毎回取り直し、公表の遅れや速報値の訂正を取り込む。
+- --fill-gaps 指定時、一部の号機だけでも行が不足している過去の日を自動補完する。
+- OCCTO の空欄は 0 に変換せず、空欄のまま保存する。
 """
 
 from __future__ import annotations
@@ -22,17 +24,17 @@ sys.path.insert(0, str(ROOT))
 from occto_core import (
     BASE_URL,
     DATA_RAW_DIR,
-    SLOTS_PER_DAY,
     SYSTEM_START_DATE,
+    find_incomplete_days,
     format_slot_dt,
-    inspect_date_coverage,
     normalize_plant_name,
-    safe_float,
+    parse_slot_value,
     upsert_records_by_business_year,
 )
 
 JST = timezone(timedelta(hours=9))
 CHUNK_DAYS = 7
+REFETCH_DAYS = 14
 REQUEST_DELAY_SEC = 1.5
 MAX_RETRIES = 3
 
@@ -67,28 +69,20 @@ def compute_fetch_ranges(
     if mode == "full":
         return [(SYSTEM_START_DATE, end_limit)]
 
-    latest_complete, day_counts = inspect_date_coverage(raw_dir)
-    if latest_complete is None:
+    latest, incomplete_days = find_incomplete_days(raw_dir)
+    if latest is None:
         return [(SYSTEM_START_DATE, end_limit)]
 
+    # 1. 直近 REFETCH_DAYS 日は毎回取り直す（公表の遅れや、速報値の訂正を取り込むため）
     target_days: set[date] = set()
-
-    # 1. 最新の完全データ日の翌日〜end_limit を追加
-    cur = latest_complete + timedelta(days=1)
+    cur = min(latest + timedelta(days=1), end_limit - timedelta(days=REFETCH_DAYS - 1))
     while cur <= end_limit:
         target_days.add(cur)
         cur += timedelta(days=1)
 
-    # 2. --fill-gaps 時は、データ開始日〜latest_complete の中で 48 スロット未満の日を検出
-    if fill_gaps and day_counts:
-        first_existing = date.fromisoformat(min(day_counts.keys()))
-        # システム稼働直後（2024-03-19〜2024-03-24）は一部プラントのみ公開だった可能性があるため、
-        # スロット数（ユニーク時刻数）が 48 未満の日のみ対象とする
-        d = first_existing
-        while d <= latest_complete:
-            if day_counts.get(d.isoformat(), 0) < SLOTS_PER_DAY:
-                target_days.add(d)
-            d += timedelta(days=1)
+    # 2. --fill-gaps 時は、いずれかの号機で行が不足している過去の日も対象にする
+    if fill_gaps:
+        target_days.update(d for d in incomplete_days if d <= end_limit)
 
     if not target_days:
         return []
@@ -147,7 +141,7 @@ def acquire_occto_cookie() -> str:
     raise RuntimeError(f"OCCTO 認証に {MAX_RETRIES} 回連続で失敗しました: {last_err}")
 
 
-def fetch_chunk(session, cookie_str: str, start_d: date, end_d: date) -> List[Tuple[str, str, str, float]]:
+def fetch_chunk(session, cookie_str: str, start_d: date, end_d: date) -> List[Tuple[str, str, str, float | None]]:
     """指定期間（最大7日）の原子力発電30分実績を取得してレコード一覧を返す。"""
     payload = [
         ("tgtDateDateFrom", start_d.strftime("%Y/%m/%d")),
@@ -176,7 +170,7 @@ def fetch_chunk(session, cookie_str: str, start_d: date, end_d: date) -> List[Tu
             resp.raise_for_status()
             body = resp.json()
             items = body.get("data", {}).get("items", [])
-            records: List[Tuple[str, str, str, float]] = []
+            records: List[Tuple[str, str, str, float | None]] = []
             for item in items:
                 raw_date = item.get("tgtDate")
                 if not raw_date:
@@ -185,7 +179,7 @@ def fetch_chunk(session, cookie_str: str, start_d: date, end_d: date) -> List[Tu
                 h_nm = normalize_plant_name(item.get("htdnsNm", ""))
                 u_nm = str(item.get("unitNm") or "").strip()
                 for h, m in VALID_SLOTS:
-                    val = safe_float(item.get(f"htdnRslt{h:02}{m:02}"))
+                    val = parse_slot_value(item.get(f"htdnRslt{h:02}{m:02}"))
                     dt_str = format_slot_dt(day_str, h, m)
                     records.append((dt_str, h_nm, u_nm, val))
             return records
@@ -225,7 +219,7 @@ def run_fetch(
     cookie_str = acquire_occto_cookie()
     session = requests.Session()
 
-    buffered: List[Tuple[str, str, str, float]] = []
+    buffered: List[Tuple[str, str, str, float | None]] = []
     total_saved_records = 0
 
     try:
@@ -268,7 +262,7 @@ def parse_date(s: str | None) -> date | None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="OCCTO 原子力発電30分実績の自動差分取得")
     parser.add_argument("--mode", choices=["update", "full"], default="update", help="取得モード (default: update)")
-    parser.add_argument("--fill-gaps", action="store_true", help="過去の欠損日（48スロット未満）も自動検出し補完する")
+    parser.add_argument("--fill-gaps", action="store_true", help="過去の欠損日（一部号機のみの欠損を含む）も自動検出し補完する")
     parser.add_argument("--from", dest="date_from", type=parse_date, default=None, help="開始日 (YYYY-MM-DD)")
     parser.add_argument("--to", dest="date_to", type=parse_date, default=None, help="終了日 (YYYY-MM-DD)")
     parser.add_argument("--raw-dir", type=Path, default=DATA_RAW_DIR, help="年別 CSV.gz の保存先")

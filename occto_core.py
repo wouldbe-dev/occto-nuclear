@@ -22,6 +22,8 @@ SYSTEM_START_DATE = date(2024, 3, 19)
 KWH_PER_MWH = 1000.0
 SLOT_HOURS = 0.5
 SLOTS_PER_DAY = 48
+# この日数以上データが途切れた号機は公表対象から外れたとみなし、欠損補完の対象にしない
+RETIRED_AFTER_DAYS = 30
 
 # 号機別定格出力（MW）。運転中・停止中の号機は JANSI 公表値（2026年9月時点、
 # https://www.genanshin.jp/db/fm/plantstatusN.php ）に基づく。
@@ -122,6 +124,14 @@ NUCLEAR_MASTER = [
     ]},
 ]
 
+# OCCTO の空欄だけでは停止と判定できないが、公表資料で停止が確認できている期間。
+# (発電所, 号機): [(停止した最初のコマ, 最後のコマ)]（コマは 30 分の終了時刻 dt）
+KNOWN_OUTAGES = {
+    # 第28回定期検査。発電停止 2025-03-02 10:58、並列 2025-05-23 18:00（福井県 原子力安全対策課 月例資料）。
+    # この前後の空欄（2024-12-08〜 と 〜2025-06-25）は運転中で、OCCTO に値が無いだけ。
+    ("美浜", "3号機"): [("2025-03-02 11:30", "2025-05-23 18:00")],
+}
+
 SORT_ORDER = [p["plant"] for p in NUCLEAR_MASTER]
 PLANT_MASTER_MAP = {p["plant"]: p for p in NUCLEAR_MASTER}
 PLANT_SORT_IDX = {plant: idx for idx, plant in enumerate(SORT_ORDER)}
@@ -210,16 +220,14 @@ def get_unit_meta(plant_name: str, unit_nm: str) -> dict:
     }
 
 
-def safe_float(val) -> float:
+def parse_slot_value(val) -> Optional[float]:
+    """OCCTO のコマ値 (kWh) を float にする。空欄など数値でないものは None（0 とは区別する）。"""
     if val is None:
-        return 0.0
-    s = str(val).replace(",", "").strip()
-    if s in ("", "-", "None"):
-        return 0.0
+        return None
     try:
-        return float(s)
+        return float(str(val).replace(",", "").strip())
     except ValueError:
-        return 0.0
+        return None
 
 
 def slot_dt_to_business_date(dt_str: str) -> str:
@@ -250,9 +258,9 @@ def list_year_files(raw_dir: Path = DATA_RAW_DIR) -> List[Path]:
     return sorted(raw_dir.glob("occto_*.csv.gz"))
 
 
-def read_year_csv(path: Path) -> Dict[Tuple[str, str, str], float]:
-    """年別 .csv.gz を読み込み {(dt, htdns_nm, unit_nm): value_kwh} 辞書を返す。"""
-    records: Dict[Tuple[str, str, str], float] = {}
+def read_year_csv(path: Path) -> Dict[Tuple[str, str, str], Optional[float]]:
+    """年別 .csv.gz を読み込み {(dt, htdns_nm, unit_nm): value_kwh} 辞書を返す（空欄は None）。"""
+    records: Dict[Tuple[str, str, str], Optional[float]] = {}
     if not path.exists():
         return records
     with gzip.open(path, "rt", encoding="utf-8", newline="") as f:
@@ -263,11 +271,11 @@ def read_year_csv(path: Path) -> Dict[Tuple[str, str, str], float]:
         for row in reader:
             if len(row) < 4:
                 continue
-            records[(row[0], row[1], row[2])] = float(row[3])
+            records[(row[0], row[1], row[2])] = float(row[3]) if row[3] else None
     return records
 
 
-def write_year_csv(path: Path, records: Dict[Tuple[str, str, str], float]) -> None:
+def write_year_csv(path: Path, records: Dict[Tuple[str, str, str], Optional[float]]) -> None:
     """{(dt, htdns_nm, unit_nm): value_kwh} をソートして年別 .csv.gz に書き出す。
 
     mtime=0 を指定することで、同一データ再生成時にバイナリ差分が出ないようにする。
@@ -280,7 +288,12 @@ def write_year_csv(path: Path, records: Dict[Tuple[str, str, str], float]) -> No
                 writer = csv.writer(text_f, lineterminator="\n")
                 writer.writerow(["dt", "htdns_nm", "unit_nm", "value"])
                 for (dt_str, plant, unit), val in sorted(records.items()):
-                    val_str = "0" if val == 0.0 else (str(int(val)) if val.is_integer() else f"{val:.3f}".rstrip("0").rstrip("."))
+                    if val is None:
+                        val_str = ""
+                    elif val == 0.0:
+                        val_str = "0"
+                    else:
+                        val_str = str(int(val)) if val.is_integer() else f"{val:.3f}".rstrip("0").rstrip(".")
                     writer.writerow([dt_str, plant, unit, val_str])
     tmp_path.replace(path)
 
@@ -291,14 +304,16 @@ def _text_wrapper(gz_file):
 
 
 def upsert_records_by_business_year(
-    new_records: Iterable[Tuple[str, str, str, float]],
+    new_records: Iterable[Tuple[str, str, str, Optional[float]]],
     raw_dir: Path = DATA_RAW_DIR,
 ) -> Dict[int, int]:
     """レコード (dt, htdns_nm, unit_nm, value) を business_date の年別ファイルへアップサートする。
 
+    取得済みの発電量（0 以外）は、後から空欄が返ってきても消さない。
+
     戻り値: {year: 更新後の総行数}
     """
-    by_year: Dict[int, List[Tuple[str, str, str, float]]] = defaultdict(list)
+    by_year: Dict[int, List[Tuple[str, str, str, Optional[float]]]] = defaultdict(list)
     for dt_str, plant, unit, val in new_records:
         bdate = slot_dt_to_business_date(dt_str)
         year = int(bdate[:4])
@@ -309,27 +324,41 @@ def upsert_records_by_business_year(
         path = year_csv_path(year, raw_dir)
         existing = read_year_csv(path)
         for dt_str, plant, unit, val in rows:
-            existing[(dt_str, plant, unit)] = val
+            key = (dt_str, plant, unit)
+            if val is None and existing.get(key):
+                continue
+            existing[key] = val
         write_year_csv(path, existing)
         summary[year] = len(existing)
     return summary
 
 
-def inspect_date_coverage(raw_dir: Path = DATA_RAW_DIR) -> Tuple[Optional[date], Dict[str, int]]:
-    """全 .csv.gz を走査し、(最新の完全データ日, {business_date: スロット数(ユニーク時刻数)}) を返す。"""
-    day_slots: Dict[str, set] = defaultdict(set)
+def find_incomplete_days(raw_dir: Path = DATA_RAW_DIR) -> Tuple[Optional[date], List[date]]:
+    """全 .csv.gz を号機ごとに走査し、(データがある最新日, 行が不足している日のリスト) を返す。
+
+    各号機は初出日から RETIRED_AFTER_DAYS 日以上途切れるまで、毎日 48 行あるはずとみなす。
+    一部エリアだけ公表が遅れた日も検出できる。値が空欄の行は「公表済み」として数える。
+    """
+    unit_days: Dict[Tuple[str, str], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for path in list_year_files(raw_dir):
         with gzip.open(path, "rt", encoding="utf-8", newline="") as f:
             reader = csv.reader(f)
             next(reader, None)
             for row in reader:
-                if len(row) < 4:
-                    continue
-                dt_str = row[0]
-                bdate = slot_dt_to_business_date(dt_str)
-                day_slots[bdate].add(dt_str)
+                if len(row) >= 4:
+                    unit_days[(row[1], row[2])][slot_dt_to_business_date(row[0])] += 1
 
-    counts = {d: len(s) for d, s in day_slots.items()}
-    complete_days = [d for d, c in counts.items() if c >= SLOTS_PER_DAY]
-    latest_complete = date.fromisoformat(max(complete_days)) if complete_days else None
-    return latest_complete, counts
+    if not unit_days:
+        return None, []
+
+    latest = date.fromisoformat(max(max(days) for days in unit_days.values()))
+    incomplete: set = set()
+    for days in unit_days.values():
+        last_seen = date.fromisoformat(max(days))
+        retired = (latest - last_seen).days >= RETIRED_AFTER_DAYS
+        d = date.fromisoformat(min(days))
+        while d <= (last_seen if retired else latest):
+            if days.get(d.isoformat(), 0) < SLOTS_PER_DAY:
+                incomplete.add(d)
+            d += timedelta(days=1)
+    return latest, sorted(incomplete)
