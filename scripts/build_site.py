@@ -541,6 +541,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <p>電力広域的運営推進機関（OCCTO）公開30分値実績の日次自動収集・可視化ダッシュボード</p>
       </div>
       <div class="meta-badges">
+        <span class="badge"><a href="europe/index.html" style="color:var(--blue);text-decoration:none">🇪🇺 欧州版へ</a></span>
         <span class="badge">収録期間: <strong id="meta-range">-</strong></span>
         <span class="badge">最終ビルド: <strong id="meta-updated">-</strong></span>
       </div>

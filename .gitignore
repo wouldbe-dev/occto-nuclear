@@ -15,3 +15,7 @@ venv/
 Thumbs.db
 old/
 newplot.png
+
+# ENTSO-E File Library からダウンロードした元ファイル（取り込み後は不要）
+data/**/*.zip
+data/**/*16.1.A*.csv

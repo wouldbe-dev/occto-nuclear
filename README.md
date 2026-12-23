@@ -16,6 +16,8 @@
   - 指標切替（設備利用率 % / 発電量 MWh）、粒度切替（30分[全期間から最大7日間] / 日別 / 週別 / 月別）、期間指定、表示中データの CSV ダウンロード（`missing_hours` 列が 0 でない行は、欠測の分だけ発電量が少なくなっています）
 - **ローカル単体でも閲覧可能**：`site/index.html` はサーバー不要で、ダブルクリックするだけでブラウザ表示できます（グラフ描画ライブラリの読み込みにインターネット接続が必要です。30 日より前の 30 分表示は Web 版のみ対応）。
 
+- **欧州版ページ**：ENTSO-E の公開データから、欧州 13 か国の号機別稼働状況を `site/europe/index.html` に表示します（詳細は「欧州版」の節）。
+
 ---
 
 ## GitHub への公開・自動化セットアップ手順（初回のみ・約5分）
@@ -71,6 +73,36 @@ python scripts/build_site.py
 
 ---
 
+## 欧州版（ENTSO-E）
+
+[ENTSO-E Transparency Platform](https://transparency.entsoe.eu/) の API から、号機別（A73）と国別合計（A75）の原子力発電実績を取得します。
+
+**準備**：同サイトで発行した API トークンを、次の名前で登録します。トークンをファイルに書いたりコミットしたりしないでください。
+
+- 自動更新用：GitHub リポジトリの Settings → Secrets and variables → Actions に `ENTSOE_TOKEN`
+- PC での実行用：Windows のユーザー環境変数 `ENTSOE_TOKEN`
+
+```powershell
+# 直近 14 日分の取り直しと、過去の未取得分の補完（件数 = 国 × 日）
+python scripts/fetch_europe.py --max-backfill 150
+
+# File Library からダウンロードした ZIP（data フォルダ直下）の取り込み
+python scripts/import_europe_files.py
+
+# ページの生成 -> site/europe/index.html
+python scripts/build_europe.py
+```
+
+- **自動更新**：`europe_update.yml` が毎日 JST 3 時台に取得とデータの保存を行い、その後の日本版の更新と一緒に公開されます。欧州側が失敗しても日本版の更新は止まりません。
+- **過去分**：API では号機別を 1 回に 1 か国 1 日分しか取得できないため、2024-01-01 以降は File Library の月別ファイル（`ActualGenerationOutputPerGenerationUnit_16.1.A_r3`）から取り込み済みです。その後に生じた抜けは、日次更新が自動で補完します。
+- **公表の時期**：国別合計は前日分まで、号機別は国により数日〜1 週間以上遅れて公表されます。
+- **日付**：UTC の 0 時で区切ります（日本時間の 9 時）。
+- **停止と欠測**：停止中の号機は 0 や所内消費として公表されるため、値がない時間は「データなし」とします。高出力から突然 0 になり、直後に元の出力へ戻る区間は、原子炉では起こり得ないため「データなし」に直します。収録の末尾で突然 0 になり、国別合計と大きく合わない分も同じ扱いです。`data/europe` には、1 日の中で完結するものだけ直した値を保存し、日をまたぐものはページの生成時に直します。
+- **英国**は 2021 年に ENTSO-E への掲載が終了したため含みません。
+- **データの再利用について**：出典は ENTSO-E Transparency Platform で、`data/europe` はその公開データを編集・加工したものです（ENTSO-E が作成・推奨するものではありません）。発電実績（16.1）は、ENTSO-E が CC BY 4.0 で自由な再利用を認めているデータの一覧に含まれていません。再利用する場合は [ENTSO-E の利用規約](https://transparencyplatform.zendesk.com/hc/en-us/articles/40921911218961-Legal-Terms-and-Conditions)を確認してください。
+
+---
+
 ## ディレクトリ構成
 
 | パス | 役割 |
@@ -79,6 +111,12 @@ python scripts/build_site.py
 | `scripts/migrate_sqlite_to_csv.py` | 既存 `occto_data.db` → `data/raw/occto_YYYY.csv.gz` への移行ツール |
 | `scripts/fetch_occto.py` | OCCTO からの自動差分取得・欠損補完 CLI（Playwright + requests） |
 | `scripts/build_site.py` | `data/raw/` → `site/index.html` & `site/data/dashboard_data.js` の静的サイト生成 |
+| `europe_core.py` | 欧州版の炉の一覧・ENTSO-E 応答の解析・データの読み書き |
+| `scripts/fetch_europe.py` | ENTSO-E からの差分取得・過去分の補完 |
+| `scripts/import_europe_files.py` | File Library の月別ファイル（ZIP / CSV）の取り込み |
+| `scripts/build_europe.py` | `data/europe/` → `site/europe/` のページ生成 |
+| `.github/workflows/europe_update.yml` | 欧州データの日次取得ワークフロー |
+| `data/europe/` | 号機別 1 時間値（月別）と国別の日別合計 |
 | `.github/workflows/daily_update.yml` | 毎日 JST 06:00 実行の GitHub Actions ワークフロー |
 | `data/raw/occto_YYYY.csv.gz` | 蓄積された 30 分値生データ（年別 gzip 圧縮 CSV） |
 

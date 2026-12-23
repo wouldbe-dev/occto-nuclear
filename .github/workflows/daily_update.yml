@@ -27,7 +27,10 @@ on:
     paths:
       - "occto_core.py"
       - "scripts/build_site.py"
+      - "europe_core.py"
+      - "scripts/build_europe.py"
       - "data/raw/**"
+      - "data/europe/**"
       - ".github/workflows/daily_update.yml"
 
 permissions:
@@ -96,6 +99,10 @@ jobs:
 
       - name: Build static HTML dashboard
         run: python scripts/build_site.py
+
+      # 欧州ページの生成に失敗しても、日本版の公開は続ける
+      - name: Build Europe dashboard
+        run: python scripts/build_europe.py || echo "::warning::欧州ページの生成に失敗しました"
 
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v6

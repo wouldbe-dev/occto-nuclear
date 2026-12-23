@@ -1,0 +1,65 @@
+name: Europe (ENTSO-E) Data Update
+
+# 欧州分の取得とデータの保存だけを行う。公開は、この後の Daily OCCTO Update がまとめて行う。
+# 別のワークフローにしてあるので、ここが失敗しても日本版の更新は止まらない。
+on:
+  schedule:
+    # UTC 18:17 = JST 03:17（06:00 の日本版の更新・公開より前に終える）
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+    inputs:
+      max_backfill:
+        description: "古い未取得分を補う件数（国 × 日）"
+        type: string
+        default: "150"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "europe-update"
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Run tests
+        run: python -m unittest discover tests
+
+      - name: Install requests
+        run: pip install --retries 5 "$(grep -i '^requests' requirements-ci.txt)"
+
+      - name: Fetch ENTSO-E nuclear generation data
+        env:
+          ENTSOE_TOKEN: ${{ secrets.ENTSOE_TOKEN }}
+          MAX_BACKFILL: ${{ inputs.max_backfill || '150' }}
+          PYTHONUNBUFFERED: "1"
+        run: python scripts/fetch_europe.py --max-backfill "$MAX_BACKFILL"
+
+      # 途中で失敗しても、そこまでに取得できた分は保存する
+      - name: Commit updated data files
+        if: ${{ !cancelled() }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/europe
+          if git diff --cached --quiet; then
+            echo "データ差分なし（コミット不要）"
+          else
+            git commit -m "data: ENTSO-E daily update ($(date -u +%Y-%m-%d)) [skip ci]"
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push
+          fi
+
+      - name: Check data freshness
+        run: python scripts/fetch_europe.py --check-fresh
